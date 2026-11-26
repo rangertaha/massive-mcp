@@ -1,0 +1,172 @@
+name: Release
+
+# Push a version tag to build and publish a release:
+#   git tag v0.1.0 && git push origin v0.1.0
+# The tag must match `version` in the workspace Cargo.toml.
+# Tags with a pre-release suffix (v0.2.0-rc.1) are published as pre-releases.
+
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing tag to (re)build, e.g. v0.1.0"
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN: massive
+
+jobs:
+  check:
+    name: Check version and test
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+      version: ${{ steps.tag.outputs.version }}
+      prerelease: ${{ steps.tag.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.inputs.tag || github.ref }}
+      - id: tag
+        name: Resolve tag and compare with Cargo.toml
+        shell: bash
+        run: |
+          tag="${{ github.event.inputs.tag || github.ref_name }}"
+          version="${tag#v}"
+          cargo_version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          if [ "$version" != "$cargo_version" ]; then
+            echo "::error::tag $tag does not match Cargo.toml version $cargo_version"
+            exit 1
+          fi
+          prerelease=false
+          case "$version" in *-*) prerelease=true ;; esac
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo test --locked
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: check
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04 # older glibc = wider compatibility
+            archive: tar.gz
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-22.04-arm
+            archive: tar.gz
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+          - target: aarch64-apple-darwin
+            os: macos-latest # Apple Silicon
+            archive: tar.gz
+          - target: x86_64-apple-darwin
+            os: macos-latest # cross-compiled; smoke-tested under Rosetta 2
+            archive: tar.gz
+            rosetta: true
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@1.95.0
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+      - name: Build
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: cargo build --release --locked -p massive-cli --target ${{ matrix.target }}
+
+      - name: Smoke test
+        shell: bash
+        env:
+          MASSIVE_CONFIG: ${{ runner.temp }}/massive-config.toml
+          MASSIVE_DATA_DIR: ${{ runner.temp }}/massive-data
+        run: |
+          # an explicit data dir must already exist (never auto-created)
+          mkdir -p "$MASSIVE_DATA_DIR"
+          exe="target/${{ matrix.target }}/release/$BIN"
+          [ -f "$exe.exe" ] && exe="$exe.exe"
+          run=("$exe")
+          if [ "${{ matrix.rosetta }}" = "true" ]; then
+            softwareupdate --install-rosetta --agree-to-license > /dev/null 2>&1 || true
+            run=(arch -x86_64 "$exe")
+          fi
+          file "$exe" || true
+          "${run[@]}" --version
+          "${run[@]}" indicators > /dev/null
+          "${run[@]}" query "SELECT 1 AS ok"
+
+      - name: Package
+        id: package
+        shell: bash
+        run: |
+          name="$BIN-${{ needs.check.outputs.version }}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          src="target/${{ matrix.target }}/release/$BIN"
+          [ -f "$src.exe" ] && src="$src.exe"
+          cp "$src" README.md LICENSE "dist/$name/"
+          [ "$RUNNER_OS" = "macOS" ] && xattr -cr "dist/$name" || true
+          cp -r docs "dist/$name/docs"
+          cd dist
+          if [ "${{ matrix.archive }}" = "zip" ]; then
+            7z a -tzip "$name.zip" "$name" > /dev/null
+            echo "file=$name.zip" >> "$GITHUB_OUTPUT"
+          else
+            tar czf "$name.tar.gz" "$name"
+            echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/${{ steps.package.outputs.file }}
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub release
+    needs: [check, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.check.outputs.tag }}
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum * > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Create or update release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check.outputs.tag }}
+          PRERELEASE: ${{ needs.check.outputs.prerelease }}
+        run: |
+          flags=(--title "massive $TAG" --generate-notes --verify-tag)
+          [ "$PRERELEASE" = "true" ] && flags+=(--prerelease)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            gh release create "$TAG" dist/* "${flags[@]}"
+          fi

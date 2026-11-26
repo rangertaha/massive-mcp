@@ -1,0 +1,411 @@
+//! Download / backfill tools (structured I/O). Jobs run in the background and
+//! are guarded by config: `mcp.allow_sync`, `mcp.max_sync_gb`, `mcp.sync_allowlist`.
+
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use massive_core::catalog::{self, Dataset};
+use massive_core::sync::{local_datasets, Progress, SyncPlan};
+use massive_core::{SyncRequest, Syncer};
+use rmcp::handler::server::wrapper::{Json, Parameters};
+use rmcp::schemars::{self, JsonSchema};
+use rmcp::{tool, tool_router};
+use serde::{Deserialize, Serialize};
+
+use super::parse_date;
+use crate::jobs::{JobState, JobStatus};
+use crate::server::MassiveServer;
+
+const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+fn e<E: std::fmt::Display>(err: E) -> String {
+    format!("{err:#}")
+}
+
+fn gib(bytes: u64) -> f64 {
+    (bytes as f64 / GIB * 1000.0).round() / 1000.0
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct SyncArgs {
+    /// Dataset: table name (`stocks_day`, `stocks_minute`, `options_day`, ...) or raw S3
+    /// prefix from list_remote_datasets (e.g. `us_futures_cme/minute_aggs_v1`).
+    pub dataset: String,
+    /// Start date YYYY-MM-DD (inclusive).
+    pub from: String,
+    /// End date YYYY-MM-DD (inclusive, default today).
+    pub to: Option<String>,
+    /// Re-download days already present.
+    #[serde(default)]
+    pub force: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DateRange {
+    pub from: String,
+    pub to: String,
+    /// Number of daily files in the range.
+    pub days: usize,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct PlanOutput {
+    pub table: String,
+    pub prefix: String,
+    pub from: String,
+    pub to: String,
+    pub files_to_fetch: usize,
+    pub files_up_to_date: usize,
+    pub download_gib: f64,
+    /// Missing (or changed) days grouped into consecutive ranges.
+    pub missing: Vec<DateRange>,
+    /// The configured cap for agent-started downloads.
+    pub max_sync_gib: f64,
+    pub within_cap: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemoteDataset {
+    pub prefix: String,
+    pub table: String,
+    /// Whether this table already exists locally.
+    pub local: bool,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemoteDatasetsOutput {
+    pub datasets: Vec<RemoteDataset>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct GapsArgs {
+    /// Datasets/tables to check (default: every local table).
+    #[serde(default)]
+    pub datasets: Vec<String>,
+    /// Start of the range (default: each table's first local date).
+    pub from: Option<String>,
+    /// End of the range (default: today).
+    pub to: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct GapsOutput {
+    pub tables: Vec<PlanOutput>,
+    pub total_files_to_fetch: usize,
+    pub total_download_gib: f64,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StartOutput {
+    /// Started job ids (poll with sync_status).
+    pub jobs: Vec<JobStatus>,
+    /// Tables already complete (nothing to do).
+    pub up_to_date: Vec<String>,
+    /// Tables skipped with the reason (cap, allowlist, already running).
+    pub skipped: Vec<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct JobArgs {
+    /// Job id from sync_start / backfill_start. Omit in sync_status to list all jobs.
+    pub job_id: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct JobsOutput {
+    pub jobs: Vec<JobStatus>,
+}
+
+fn plan_output(p: &SyncPlan, cap_gib: f64) -> PlanOutput {
+    let pos = |d: NaiveDate| p.remote_dates.binary_search(&d).unwrap_or(0);
+    PlanOutput {
+        table: p.table.clone(),
+        prefix: p.prefix.clone(),
+        from: p.from.to_string(),
+        to: p.to.to_string(),
+        files_to_fetch: p.files_to_fetch,
+        files_up_to_date: p.files_up_to_date,
+        download_gib: gib(p.download_bytes),
+        missing: p
+            .missing_ranges()
+            .into_iter()
+            .map(|(a, b)| DateRange {
+                from: a.to_string(),
+                to: b.to_string(),
+                days: pos(b) - pos(a) + 1,
+            })
+            .collect(),
+        max_sync_gib: cap_gib,
+        within_cap: gib(p.download_bytes) <= cap_gib,
+    }
+}
+
+impl MassiveServer {
+    fn today() -> NaiveDate {
+        chrono::Utc::now().date_naive()
+    }
+
+    fn check_allowed(&self, ds: &Dataset) -> Result<(), String> {
+        let m = &self.cfg.mcp;
+        if !m.allow_sync {
+            return Err("downloads are disabled for agents (mcp.allow_sync = false)".into());
+        }
+        let tick = ds.prefix.contains("trades") || ds.prefix.contains("quotes");
+        if tick && !m.allow_tick_data {
+            return Err(format!(
+                "`{}` is tick data (GBs per day); agents may only download it when \
+                 mcp.allow_tick_data = true. Ask the user, or use aggregates instead",
+                ds.table
+            ));
+        }
+        if !m.sync_allowlist.is_empty()
+            && !m.sync_allowlist.iter().any(|x| *x == ds.table || *x == ds.prefix)
+        {
+            return Err(format!(
+                "`{}` is not in mcp.sync_allowlist ({})",
+                ds.table,
+                m.sync_allowlist.join(", ")
+            ));
+        }
+        Ok(())
+    }
+
+    /// Plans for the requested datasets (or all local ones) over a range.
+    async fn gap_plans(
+        &self,
+        syncer: &Syncer,
+        datasets: &[String],
+        from: Option<NaiveDate>,
+        to: Option<NaiveDate>,
+    ) -> Result<Vec<(Dataset, SyncPlan)>, String> {
+        let lake = self.engine.read().await.lake().clone();
+        let local = local_datasets(&lake).map_err(e)?;
+        let targets: Vec<(Dataset, Option<NaiveDate>)> = if datasets.is_empty() {
+            local
+        } else {
+            datasets
+                .iter()
+                .map(|name| {
+                    let ds = catalog::resolve(name).map_err(e)?;
+                    let first =
+                        local.iter().find(|(d, _)| d.table == ds.table).and_then(|(_, f)| *f);
+                    Ok((ds, first))
+                })
+                .collect::<Result<_, String>>()?
+        };
+        let to = to.unwrap_or_else(Self::today);
+        let mut out = vec![];
+        for (ds, first) in targets {
+            let Some(from) = from.or(first) else {
+                return Err(format!("`{}` has no local data; give `from`", ds.table));
+            };
+            let req = SyncRequest { dataset: ds.clone(), from, to, force: false };
+            out.push((ds, syncer.plan(&req).await.map_err(e)?));
+        }
+        Ok(out)
+    }
+
+    /// Start one background job; returns its status.
+    fn spawn_job(&self, syncer: Syncer, ds: Dataset, plan: SyncPlan) -> Result<JobStatus, String> {
+        let job = self
+            .jobs
+            .create_if_idle(plan)
+            .map_err(|j| format!("{}: job {} is already running", ds.table, j.id))?;
+        let (job2, this) = (job.clone(), self.clone());
+        let handle = tokio::spawn(async move {
+            let progress: Arc<dyn Progress> = job2.counters.clone();
+            let result = syncer.run(&ds, &job2.plan, progress).await;
+            {
+                let mut st = job2.state.lock().unwrap();
+                if *st == JobState::Cancelled {
+                    return;
+                }
+                match result {
+                    Ok(report) => {
+                        *st = if report.files_failed == 0 {
+                            JobState::Done
+                        } else {
+                            JobState::Failed
+                        };
+                        *job2.report.lock().unwrap() = Some(report);
+                    }
+                    Err(err) => {
+                        *st = JobState::Failed;
+                        *job2.error.lock().unwrap() = Some(format!("{err:#}"));
+                    }
+                }
+            }
+            this.refresh_engine().await;
+        });
+        *job.abort.lock().unwrap() = Some(handle.abort_handle());
+        Ok(job.status())
+    }
+
+    /// Start jobs for plans, applying allowlist, running-job and total size cap checks.
+    fn start_plans(&self, syncer: &Syncer, plans: Vec<(Dataset, SyncPlan)>) -> StartOutput {
+        let mut out = StartOutput { jobs: vec![], up_to_date: vec![], skipped: vec![] };
+        // The cap is global: bytes still pending in running jobs count too.
+        let mut budget = self.cfg.mcp.max_sync_gb - gib(self.jobs.pending_bytes());
+        for (ds, plan) in plans {
+            if plan.files_to_fetch == 0 {
+                out.up_to_date.push(ds.table);
+                continue;
+            }
+            if let Err(msg) = self.check_allowed(&ds) {
+                out.skipped.push(format!("{}: {msg}", ds.table));
+                continue;
+            }
+            let size = gib(plan.download_bytes);
+            if size > budget {
+                out.skipped.push(format!(
+                    "{}: {size:.2} GiB exceeds remaining cap {:.2} GiB (mcp.max_sync_gb, minus running jobs); narrow the range",
+                    ds.table,
+                    budget.max(0.0)
+                ));
+                continue;
+            }
+            match self.spawn_job(syncer.clone(), ds, plan) {
+                Ok(status) => {
+                    budget -= size;
+                    out.jobs.push(status);
+                }
+                Err(msg) => out.skipped.push(msg),
+            }
+        }
+        out
+    }
+}
+
+#[tool_router(router = sync_router, vis = "pub(crate)")]
+impl MassiveServer {
+    #[tool(
+        description = "List datasets available in the Massive flat-files bucket and whether each exists locally."
+    )]
+    async fn list_remote_datasets(&self) -> Result<Json<RemoteDatasetsOutput>, String> {
+        let syncer = Syncer::new(&self.cfg).map_err(e)?;
+        let local = self.engine.read().await.lake().tables();
+        let known = catalog::known();
+        let datasets = syncer
+            .flat_files()
+            .discover()
+            .await
+            .map_err(e)?
+            .into_iter()
+            .map(|prefix| {
+                let table = known
+                    .iter()
+                    .find(|d| d.prefix == prefix)
+                    .map(|d| d.table.clone())
+                    .unwrap_or_else(|| catalog::table_for_prefix(&prefix));
+                RemoteDataset { local: local.contains(&table), prefix, table }
+            })
+            .collect();
+        Ok(Json(RemoteDatasetsOutput { datasets }))
+    }
+
+    #[tool(
+        description = "Find missing days (holes and the tail up to today) in local tables compared with \
+        what is available upstream. Use backfill_start to fill them."
+    )]
+    async fn find_gaps(
+        &self,
+        Parameters(a): Parameters<GapsArgs>,
+    ) -> Result<Json<GapsOutput>, String> {
+        let syncer = Syncer::new(&self.cfg).map_err(e)?;
+        let from = a.from.as_deref().map(|s| parse_date("from", s)).transpose()?;
+        let to = a.to.as_deref().map(|s| parse_date("to", s)).transpose()?;
+        let plans = self.gap_plans(&syncer, &a.datasets, from, to).await?;
+        let cap = self.cfg.mcp.max_sync_gb;
+        let tables: Vec<PlanOutput> = plans.iter().map(|(_, p)| plan_output(p, cap)).collect();
+        Ok(Json(GapsOutput {
+            total_files_to_fetch: tables.iter().map(|t| t.files_to_fetch).sum(),
+            total_download_gib: gib(plans.iter().map(|(_, p)| p.download_bytes).sum()),
+            tables,
+        }))
+    }
+
+    #[tool(
+        description = "Dry run for one dataset and date range: files and bytes to download, missing ranges. \
+        Call before sync_start."
+    )]
+    async fn sync_plan(
+        &self,
+        Parameters(a): Parameters<SyncArgs>,
+    ) -> Result<Json<PlanOutput>, String> {
+        let req = self.request(&a)?;
+        let plan = Syncer::new(&self.cfg).map_err(e)?.plan(&req).await.map_err(e)?;
+        Ok(Json(plan_output(&plan, self.cfg.mcp.max_sync_gb)))
+    }
+
+    #[tool(
+        description = "Download one dataset/date range in the background (only missing days unless force). \
+        Returns job ids; poll sync_status. Refused above the configured size cap."
+    )]
+    async fn sync_start(
+        &self,
+        Parameters(a): Parameters<SyncArgs>,
+    ) -> Result<Json<StartOutput>, String> {
+        let req = self.request(&a)?;
+        self.check_allowed(&req.dataset)?;
+        let syncer = Syncer::new(&self.cfg).map_err(e)?;
+        let plan = syncer.plan(&req).await.map_err(e)?;
+        Ok(Json(self.start_plans(&syncer, vec![(req.dataset, plan)])))
+    }
+
+    #[tool(
+        description = "Backfill: download every missing day for local tables (or the given datasets) from \
+        their first local date (or `from`) to today, as background jobs within the size cap."
+    )]
+    async fn backfill_start(
+        &self,
+        Parameters(a): Parameters<GapsArgs>,
+    ) -> Result<Json<StartOutput>, String> {
+        let syncer = Syncer::new(&self.cfg).map_err(e)?;
+        let from = a.from.as_deref().map(|s| parse_date("from", s)).transpose()?;
+        let to = a.to.as_deref().map(|s| parse_date("to", s)).transpose()?;
+        let plans = self.gap_plans(&syncer, &a.datasets, from, to).await?;
+        Ok(Json(self.start_plans(&syncer, plans)))
+    }
+
+    #[tool(description = "Status of a download job, or all jobs when job_id is omitted.")]
+    async fn sync_status(
+        &self,
+        Parameters(a): Parameters<JobArgs>,
+    ) -> Result<Json<JobsOutput>, String> {
+        let jobs = match a.job_id.as_deref() {
+            Some(id) => vec![self.jobs.get(id).ok_or_else(|| format!("no job `{id}`"))?.status()],
+            None => self.jobs.all().iter().map(|j| j.status()).collect(),
+        };
+        Ok(Json(JobsOutput { jobs }))
+    }
+
+    #[tool(description = "Cancel a running download job. Days already converted are kept.")]
+    async fn sync_cancel(
+        &self,
+        Parameters(a): Parameters<JobArgs>,
+    ) -> Result<Json<JobsOutput>, String> {
+        let id = a.job_id.ok_or("job_id is required")?;
+        self.jobs.cancel(&id).ok_or_else(|| format!("no job `{id}`"))?;
+        let job = self.jobs.get(&id).expect("exists");
+        Ok(Json(JobsOutput { jobs: vec![job.status()] }))
+    }
+}
+
+impl MassiveServer {
+    fn request(&self, a: &SyncArgs) -> Result<SyncRequest, String> {
+        let from = parse_date("from", &a.from)?;
+        let to = match a.to.as_deref() {
+            Some(s) => parse_date("to", s)?,
+            None => Self::today(),
+        };
+        if from > to {
+            return Err("`from` must be <= `to`".into());
+        }
+        Ok(SyncRequest {
+            dataset: catalog::resolve(&a.dataset).map_err(e)?,
+            from,
+            to,
+            force: a.force,
+        })
+    }
+}

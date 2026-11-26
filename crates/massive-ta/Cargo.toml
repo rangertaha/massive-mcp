@@ -1,0 +1,17 @@
+[package]
+name = "massive-ta"
+description = "Technical-analysis indicators in pure Rust, with optional DataFusion SQL window functions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["sql"]
+# DataFusion window functions + SQL builder. Without it the crate has no dependencies.
+sql = ["dep:datafusion"]
+
+[dependencies]
+datafusion = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
