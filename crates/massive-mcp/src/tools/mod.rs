@@ -1,0 +1,15 @@
+//! MCP tool groups. Each module contributes one rmcp `ToolRouter` to `MassiveServer`.
+//! Every tool returns `Result<Json<T>, String>`: structured JSON (`T`, with a published
+//! output schema) on success, or a tool-level error message the agent can act on.
+//! Spell the type out in full: rmcp's `#[tool]` macro detects `Json<T>` syntactically,
+//! so a type alias would silently drop the output schema.
+
+pub mod data;
+pub mod indicators;
+pub mod sync;
+
+use chrono::NaiveDate;
+pub(crate) fn parse_date(field: &str, s: &str) -> Result<NaiveDate, String> {
+    NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+        .map_err(|_| format!("`{field}` must be YYYY-MM-DD, got `{s}`"))
+}

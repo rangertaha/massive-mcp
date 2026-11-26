@@ -1,0 +1,22 @@
+[package]
+name = "massive-mcp"
+description = "MCP server exposing the massive Parquet lake to LLM agents"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+massive-core.workspace = true
+massive-ta.workspace = true
+rmcp.workspace = true
+schemars.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+flate2.workspace = true

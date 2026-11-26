@@ -1,0 +1,24 @@
+[package]
+name = "massive-cli"
+description = "CLI for downloading Massive market data and querying it with DataFusion"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "massive"
+path = "src/main.rs"
+
+[dependencies]
+massive-core.workspace = true
+massive-ta.workspace = true
+massive-mcp.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+indicatif.workspace = true
+mimalloc.workspace = true
+chrono.workspace = true
+toml.workspace = true
