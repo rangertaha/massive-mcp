@@ -19,6 +19,8 @@ agents over MCP.
 - **External drives**: run the lake from one, back it up to one.
 - Linux, macOS and Windows. One binary: `massive`.
 
+**Documentation: https://rangertaha.github.io/massive-mcp/**
+
 ## Install
 
 ```sh

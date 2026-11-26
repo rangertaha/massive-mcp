@@ -25,6 +25,8 @@ pub mod indicators;
 #[cfg(feature = "sql")]
 pub mod builder;
 #[cfg(feature = "sql")]
+pub mod docs;
+#[cfg(feature = "sql")]
 pub mod sql;
 
 use std::sync::LazyLock;

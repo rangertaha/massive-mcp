@@ -32,3 +32,6 @@ rustc-ice-*.txt
 CLAUDE.md
 CLAUDE.local.md
 .mcp.json
+
+# mdBook output
+/docs/book/book/
