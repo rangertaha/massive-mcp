@@ -1,0 +1,38 @@
+# Summary
+
+[Introduction](introduction.md)
+
+# Getting started
+
+- [Install](getting-started/install.md)
+- [Configure](getting-started/configure.md)
+- [Quick start](getting-started/quickstart.md)
+
+# User guide
+
+- [Datasets](guide/datasets.md)
+- [Downloading and backfill](guide/sync.md)
+- [Querying with SQL](guide/querying.md)
+- [Technical indicators](guide/indicators.md)
+- [Storage and backups](guide/storage.md)
+- [Configuration reference](guide/configuration.md)
+
+# MCP server (AI agents)
+
+- [Setup](mcp/setup.md)
+- [Tools](mcp/tools.md)
+- [Agent context and tips](mcp/agents.md)
+
+# Reference
+
+- [CLI](reference/cli.md)
+- [Indicator catalog](reference/indicator-catalog.md)
+- [Indicator conventions and differences](reference/indicator-notes.md)
+- [Lake layout](reference/lake-layout.md)
+- [Architecture](reference/architecture.md)
+
+# Development
+
+- [Building and testing](development/building.md)
+- [Releasing](development/releasing.md)
+- [Adding an indicator](development/adding-indicators.md)

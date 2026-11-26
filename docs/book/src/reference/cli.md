@@ -1,0 +1,308 @@
+# CLI reference
+
+<!-- Captured from `massive --help` / `massive <command> --help`. -->
+
+## massive
+
+```text
+CLI for downloading Massive market data and querying it with DataFusion
+
+Usage: massive [OPTIONS] <COMMAND>
+
+Commands:
+  config      Show or edit configuration
+  datasets    List datasets (local tables, known datasets, or remote bucket
+              prefixes)
+  sync        Download flat files for a dataset and date range into the lake
+  backfill    Fill missing days and catch up local tables to today
+  query       Run read-only SQL against the lake
+  bars        OHLCV bars with indicators for one or more tickers
+  indicators  List technical indicators (SQL window functions)
+  backup      Mirror the lake to a backup dir (e.g. external drive)
+  restore     Restore the lake from a backup dir
+  storage     Show or move the data dir (e.g. onto an external drive)
+  mcp         Run the MCP server on stdio
+  help        Print this message or the help of the given subcommand(s)
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -h, --help                 Print help
+  -V, --version              Print version
+```
+
+## massive config
+
+```text
+Show or edit configuration
+
+Usage: massive config [OPTIONS] <COMMAND>
+
+Commands:
+  show  Print the effective configuration (secrets masked)
+  path  List config files in precedence order (last wins)
+  init  Create ./massive.toml (overrides the user config)
+  set   Set a key, e.g. `massive config set download.s3_jobs 16` ("" unsets)
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -h, --help                 Print help
+```
+
+## massive datasets
+
+```text
+List datasets (local tables, known datasets, or remote bucket prefixes)
+
+Usage: massive datasets [OPTIONS]
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --remote               List prefixes available in the remote flat-files
+                             bucket
+      --known                List the built-in dataset catalog
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -h, --help                 Print help
+```
+
+## massive sync
+
+```text
+Download flat files for a dataset and date range into the lake
+
+Usage: massive sync [OPTIONS] --from <FROM> <DATASET>
+
+Arguments:
+  <DATASET>  Dataset table name (see `massive datasets --known`) or raw S3
+             prefix
+
+Options:
+      --data-dir <DATA_DIR>
+          Override the lake directory (MASSIVE_DATA_DIR is read via the config)
+      --from <FROM>
+          Start date (inclusive), YYYY-MM-DD
+      --log <LOG>
+          Log level filter (also RUST_LOG), e.g. `info`, `massive_core=debug`
+          [default: warn]
+      --to <TO>
+          End date (inclusive), default today
+      --dry-run
+          Only show what would be downloaded
+      --force
+          Re-download days already present
+  -y, --yes
+          Don't ask for confirmation
+      --jobs <JOBS>
+          Concurrent downloads (default from config)
+      --convert-jobs <CONVERT_JOBS>
+          Concurrent conversions (default: CPU count)
+  -h, --help
+          Print help
+```
+
+## massive backfill
+
+```text
+Fill missing days and catch up local tables to today
+
+Usage: massive backfill [OPTIONS] [DATASETS]...
+
+Arguments:
+  [DATASETS]...  Datasets to backfill (default: every local table)
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --from <FROM>          Start date (default: each table's first local date)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+      --to <TO>              End date (default: today)
+      --dry-run              Only report gaps; download nothing
+  -y, --yes                  Don't ask for confirmation
+      --jobs <JOBS>          Concurrent downloads (default: download.s3_jobs)
+  -h, --help                 Print help
+```
+
+## massive query
+
+```text
+Run read-only SQL against the lake
+
+Usage: massive query [OPTIONS] <SQL>
+
+Arguments:
+  <SQL>  SQL to run; reads stdin if `-`
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+  -f, --format <FORMAT>      Output format: table, csv, json [default: table]
+  -l, --limit <LIMIT>        Max rows to print (0 = unlimited) [default: 100]
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -o, --out <OUT>            Write the full result to a file (.parquet, .csv,
+                             .json) instead of printing
+  -h, --help                 Print help
+```
+
+## massive bars
+
+```text
+OHLCV bars with indicators for one or more tickers
+
+Usage: massive bars [OPTIONS] <TICKERS>...
+
+Arguments:
+  <TICKERS>...  Tickers, e.g. AAPL MSFT
+
+Options:
+      --data-dir <DATA_DIR>     Override the lake directory (MASSIVE_DATA_DIR is
+                                read via the config)
+  -t, --table <TABLE>           Aggregate table [default: stocks_day]
+      --from <FROM>             
+      --log <LOG>               Log level filter (also RUST_LOG), e.g. `info`,
+                                `massive_core=debug` [default: warn]
+      --to <TO>                 
+  -i, --indicator <INDICATORS>  Indicator expressions, e.g. -i "rsi(close,14)"
+                                -i "sma(close,50)"
+  -f, --format <FORMAT>         [default: table]
+  -l, --limit <LIMIT>           Max rows to print (0 = unlimited) [default: 0]
+  -h, --help                    Print help
+```
+
+## massive indicators
+
+```text
+List technical indicators (SQL window functions)
+
+Usage: massive indicators [OPTIONS] [NAME]
+
+Arguments:
+  [NAME]  Show details for one indicator (inputs, params, outputs, SQL)
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+  -g, --group <GROUP>        Filter by group (overlap, momentum, volatility,
+                             volume, trend, statistic, price, cycle, operator,
+                             candlestick)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -s, --search <SEARCH>      Substring search on name or description
+  -h, --help                 Print help
+```
+
+## massive backup
+
+```text
+Mirror the lake to a backup dir (e.g. external drive)
+
+Usage: massive backup [OPTIONS] <DIR>
+
+Arguments:
+  <DIR>  Directory on the backup drive, e.g. /mnt/usb/massive or E:\massive
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --delete               Delete files at the target that are gone from the
+                             source
+      --exports              Include exported query results
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+      --dry-run              Show what would be copied
+      --force                Allow --delete to remove more than half of the
+                             target's files
+  -h, --help                 Print help
+```
+
+## massive restore
+
+```text
+Restore the lake from a backup dir
+
+Usage: massive restore [OPTIONS] <DIR>
+
+Arguments:
+  <DIR>  Directory on the backup drive, e.g. /mnt/usb/massive or E:\massive
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --delete               Delete files at the target that are gone from the
+                             source
+      --exports              Include exported query results
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+      --dry-run              Show what would be copied
+      --force                Allow --delete to remove more than half of the
+                             target's files
+  -h, --help                 Print help
+```
+
+## massive storage
+
+```text
+Show or move the data dir (e.g. onto an external drive)
+
+Usage: massive storage [OPTIONS] <COMMAND>
+
+Commands:
+  show  Show the data dir, its size and whether it is available
+  move  Copy the lake to DIR, verify it, and make DIR the data dir
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -h, --help                 Print help
+```
+
+## massive mcp
+
+```text
+Run the MCP server on stdio
+
+Usage: massive mcp [OPTIONS]
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -h, --help                 Print help
+```
+
+## massive config set
+
+```text
+error: unrecognized subcommand 'config set'
+
+  tip: a similar subcommand exists: 'config'
+
+Usage: massive [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+```
+
+## massive storage move
+
+```text
+error: unrecognized subcommand 'storage move'
+
+  tip: a similar subcommand exists: 'storage'
+
+Usage: massive [OPTIONS] <COMMAND>
+
+For more information, try '--help'.
+```

@@ -29,3 +29,6 @@ rustc-ice-*.txt
 
 # Local editor config
 .mcp.json
+
+# mdBook output
+/docs/book/book/

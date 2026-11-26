@@ -1,0 +1,16 @@
+[book]
+title = "massive"
+description = "Massive.com market data in a local Parquet lake, queried with DataFusion SQL and 307 technical indicators — from a CLI or an MCP server."
+authors = ["Rangertaha"]
+language = "en"
+src = "src"
+
+[output.html]
+git-repository-url = "https://github.com/rangertaha/massive-mcp"
+edit-url-template = "https://github.com/rangertaha/massive-mcp/edit/main/docs/book/{path}"
+site-url = "/massive-mcp/"
+default-theme = "light"
+preferred-dark-theme = "navy"
+
+[output.html.search]
+limit-results = 30
