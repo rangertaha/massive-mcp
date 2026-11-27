@@ -28,6 +28,19 @@ Resources hold the detail and can be read on demand:
 | `massive://access` | Which datasets and date ranges the user's plan includes |
 | `massive://table/{name}` | One table (template): columns, coverage, five sample rows |
 
+## What the data covers
+
+Agents are told, in the connect instructions, the `massive://guide`
+resource and `list_remote_datasets` (a `coverage` note plus `asset_class` and
+`market` per dataset):
+
+- Stocks, options, indices and futures are **US markets only**; futures
+  include global underlyings traded on CME, CBOT, NYMEX and COMEX.
+- Crypto and forex are **global**.
+- There is no non-US exchange data (LSE, TSE, FTSE 100, Nikkei 225, ...).
+  For other markets the agent offers US-listed ADRs, country ETFs (EWJ, FXI,
+  EWG, VGK, ...), currency pairs or futures, and says that they are proxies.
+
 ## Built-in prompts
 
 Clients that support MCP prompts (e.g. as slash commands) offer three

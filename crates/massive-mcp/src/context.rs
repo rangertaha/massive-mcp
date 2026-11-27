@@ -186,6 +186,10 @@ get_bars with structured indicator specs, or query with SQL. Whole-market: marke
 screen; multi-ticker stats: analyze_tickers. Setup/403 problems: doctor; data integrity: verify_lake.\n\
 Rules: always filter on `date` (DATE partition column); timestamps are UTC; prices are \
 unadjusted; indicators are window functions computed per ticker in time order.\n\
+Coverage: stocks, options, indices and futures are US markets only (futures include global \
+contracts traded on CME/CBOT/NYMEX/COMEX); crypto and forex are global. There is no \
+non-US exchange data (no LSE, TSE, ...): for other markets use US-listed ADRs/ETFs \
+(e.g. EWJ, FXI, VGK, TSM), forex pairs or futures, and say that you did. Details in {URI_GUIDE}.\n\
 Read resource {URI_GUIDE} for conventions and examples, {URI_INDICATORS} for the catalog, \
 {URI_TABLE_TEMPLATE} for one table, {URI_ACCESS} for the plan. Prompts market_brief, \
 research_tickers and data_health walk through common tasks.\n\
@@ -197,6 +201,26 @@ Every result is structured (structuredContent); tabular ones also come as CSV te
 
 pub fn guide() -> String {
     r#"# massive MCP guide
+
+## Coverage (what Massive provides)
+| Asset class | Tables (prefix) | Scope |
+|---|---|---|
+| Stocks | `stocks_*` (`us_stocks_sip`) | US only: consolidated tape of all US exchanges; includes US-listed ADRs and ETFs |
+| Options | `options_*` (`us_options_opra`) | US-listed options only (OPRA) |
+| Indices | `indices_*` (`us_indices`) | US indices, e.g. `I:SPX`, `I:NDX`, `I:VIX` |
+| Futures | `us_futures_{cme,cbot,nymex,comex}_*` | US exchanges, global underlyings: rates, equity index, FX, energy, metals, grains |
+| Crypto | `crypto_*` (`global_crypto`) | Global, e.g. `X:BTCUSD` |
+| Forex | `forex_*` (`global_forex`) | Global currency pairs, e.g. `C:EURUSD` |
+
+- There is NO non-US exchange data: no London, Tokyo, Frankfurt, Hong Kong, Toronto, ...
+  listings, and no non-US indices such as FTSE 100, Nikkei 225 or DAX.
+- When asked about other markets, do not invent data. Offer US-listed proxies and say so:
+  - ADRs: `TSM`, `BABA`, `ASML`, `SONY`, `TM`, `SAP`, `NVO`, `SHEL`, `HSBC`
+  - Country/region ETFs: `EWJ` (Japan), `FXI`/`MCHI` (China), `EWG` (Germany),
+    `EWU` (UK), `VGK` (Europe), `EEM` (emerging), `INDA` (India), `EWZ` (Brazil)
+  - Currency pairs (`C:USDJPY`) and futures on global underlyings (FX, Brent, gold)
+- The user's plan may cover less (see `massive://access`). `list_remote_datasets` is the
+  authoritative list of what exists upstream; new datasets appear there automatically.
 
 ## Data model
 - One table per dataset, e.g. `stocks_day`, `stocks_minute`, `stocks_trades`,
