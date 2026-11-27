@@ -5,8 +5,12 @@
 //! - Copies `lake/` and `state/` (never `tmp/`; `exports/` optionally).
 //! - A file is copied when the destination is missing or differs in size or
 //!   modification time; mtimes are preserved so re-runs are cheap.
-//! - Each file is written to `*.partial` then renamed, and the manifest is
-//!   copied last, so an interrupted backup never claims data it does not have.
+//! - Each file is written to `*.partial` then renamed. The manifest is read
+//!   (under the lake lock) before anything is copied and written last, so a
+//!   backup — even one taken during a sync — never claims data it lacks.
+//! - A day's partition is replaced as a whole in the lake, so inside each
+//!   `date=` directory the destination keeps exactly the source's part files
+//!   (stale parts would otherwise be read together with the new ones).
 
 use std::fs::{self, File};
 use std::io;
@@ -135,9 +139,15 @@ pub fn mirror(
     if opts.include_exports {
         dirs.push("exports");
     }
-    let mut files = walk(src, &dirs)?;
-    // Manifest last: it only ever describes files already present.
-    files.sort_by_key(|p| p.starts_with("state"));
+    // Snapshot the manifest first; files listed after it are a superset.
+    let manifest_rel = Path::new("state").join("manifest.json");
+    let manifest = {
+        let _lock = crate::lake::FileLock::acquire(&src.join("state").join("manifest.lock"))?;
+        fs::read(src.join(&manifest_rel)).context("reading the manifest")?
+    };
+    let lock_rel = Path::new("state").join("manifest.lock");
+    let files: Vec<PathBuf> =
+        walk(src, &dirs)?.into_iter().filter(|p| *p != manifest_rel && *p != lock_rel).collect();
 
     let mut report = MirrorReport::default();
     for rel in &files {
@@ -158,9 +168,31 @@ pub fn mirror(
         on_bytes(meta.len());
     }
 
+    // Stale part files inside days the source has (always, not only --delete).
+    let keep: std::collections::HashSet<&PathBuf> = files.iter().collect();
+    let day_dirs: std::collections::HashSet<&Path> = files
+        .iter()
+        .filter_map(|f| f.parent())
+        .filter(|d| d.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("date=")))
+        .collect();
+    if dst.join("lake").is_dir() {
+        for rel in walk(dst, &["lake"])? {
+            let in_mirrored_day = rel.parent().is_some_and(|d| day_dirs.contains(d));
+            if in_mirrored_day && !keep.contains(&rel) {
+                if !opts.dry_run {
+                    fs::remove_file(dst.join(&rel))
+                        .with_context(|| format!("removing stale {}", rel.display()))?;
+                }
+                report.deleted += 1;
+            }
+        }
+    }
+
     if opts.delete && dst.is_dir() {
-        let keep: std::collections::HashSet<_> = files.iter().collect();
-        let existing = walk(dst, &dirs)?;
+        let existing: Vec<PathBuf> = walk(dst, &dirs)?
+            .into_iter()
+            .filter(|p| *p != manifest_rel && *p != lock_rel)
+            .collect();
         let doomed = existing.iter().filter(|r| !keep.contains(r)).count();
         anyhow::ensure!(
             opts.force || doomed * 2 <= existing.len(),
@@ -176,6 +208,20 @@ pub fn mirror(
                 report.deleted += 1;
             }
         }
+    }
+
+    // the manifest snapshot, last
+    report.total_files += 1;
+    report.total_bytes += manifest.len() as u64;
+    if fs::read(dst.join(&manifest_rel)).ok().as_deref() == Some(&manifest[..]) {
+        report.skipped += 1;
+    } else {
+        if !opts.dry_run {
+            crate::lake::write_atomic(&dst.join(&manifest_rel), &manifest)?;
+        }
+        report.copied += 1;
+        report.bytes_copied += manifest.len() as u64;
+        on_bytes(manifest.len() as u64);
     }
 
     if !opts.dry_run {
@@ -209,7 +255,8 @@ pub fn plan_bytes(src: &Path, dst: &Path, opts: &MirrorOptions) -> Result<u64> {
 /// Check that `dst` holds a complete copy of `src` (same file set and sizes).
 pub fn verify(src: &Path, dst: &Path) -> Result<()> {
     let dirs = ["lake", "state"];
-    let a = walk(src, &dirs)?;
+    let lock = Path::new("state").join("manifest.lock");
+    let a: Vec<PathBuf> = walk(src, &dirs)?.into_iter().filter(|p| *p != lock).collect();
     let b: std::collections::HashSet<_> = walk(dst, &dirs)?.into_iter().collect();
     for rel in &a {
         anyhow::ensure!(b.contains(rel), "missing in destination: {}", rel.display());
@@ -251,6 +298,26 @@ mod tests {
             mirror(s.path(), &dst, &MirrorOptions { delete: true, ..Default::default() }, &|_| {})
                 .unwrap();
         assert_eq!(r.deleted, 1);
+        verify(s.path(), &dst).unwrap();
+    }
+
+    #[test]
+    fn resynced_day_keeps_no_stale_parts() {
+        let s = tempfile::tempdir().unwrap();
+        let d = tempfile::tempdir().unwrap();
+        let day = "lake/t/year=2025/month=01/date=2025-01-02";
+        put(s.path(), &format!("{day}/part-00000.parquet"), "a");
+        put(s.path(), &format!("{day}/part-00001.parquet"), "b");
+        put(s.path(), "state/manifest.json", "{}");
+        let dst = d.path().join("backup");
+        mirror(s.path(), &dst, &MirrorOptions::default(), &|_| {}).unwrap();
+        // the day is re-synced into a single part; a day only the backup has stays
+        fs::remove_file(s.path().join(format!("{day}/part-00001.parquet"))).unwrap();
+        put(dst.as_path(), "lake/t/year=2024/month=12/date=2024-12-31/part-00000.parquet", "x");
+        let r = mirror(s.path(), &dst, &MirrorOptions::default(), &|_| {}).unwrap();
+        assert_eq!(r.deleted, 1);
+        assert!(!dst.join(format!("{day}/part-00001.parquet")).exists());
+        assert!(dst.join("lake/t/year=2024/month=12/date=2024-12-31/part-00000.parquet").exists());
         verify(s.path(), &dst).unwrap();
     }
 

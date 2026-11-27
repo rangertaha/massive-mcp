@@ -22,6 +22,15 @@ fn e<E: std::fmt::Display>(err: E) -> String {
     format!("{err:#}")
 }
 
+/// The agent download cap in bytes (non-finite or negative config = 0).
+fn cap_bytes(gb: f64) -> u64 {
+    if gb.is_finite() && gb > 0.0 {
+        (gb * GIB).min(u64::MAX as f64) as u64
+    } else {
+        0
+    }
+}
+
 fn gib(bytes: u64) -> f64 {
     (bytes as f64 / GIB * 1000.0).round() / 1000.0
 }
@@ -62,6 +71,10 @@ pub struct PlanOutput {
     /// The configured cap for agent-started downloads.
     pub max_sync_gib: f64,
     pub within_cap: bool,
+    /// Days skipped because the account's plan can't read them (known from
+    /// the cached access probe; run the `doctor` tool with probe_access).
+    pub outside_plan: usize,
+    pub access_note: Option<String>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -126,6 +139,8 @@ fn plan_output(p: &SyncPlan, cap_gib: f64) -> PlanOutput {
         files_to_fetch: p.files_to_fetch,
         files_up_to_date: p.files_up_to_date,
         download_gib: gib(p.download_bytes),
+        outside_plan: p.outside_plan,
+        access_note: p.access_note.clone(),
         missing: p
             .missing_ranges()
             .into_iter()
@@ -136,7 +151,7 @@ fn plan_output(p: &SyncPlan, cap_gib: f64) -> PlanOutput {
             })
             .collect(),
         max_sync_gib: cap_gib,
-        within_cap: gib(p.download_bytes) <= cap_gib,
+        within_cap: p.download_bytes <= cap_bytes(cap_gib),
     }
 }
 
@@ -213,57 +228,68 @@ impl MassiveServer {
             .map_err(|j| format!("{}: job {} is already running", ds.table, j.id))?;
         *job.cancel_flag.lock().unwrap() = Some(syncer.cancel_handle());
         let (job2, this) = (job.clone(), self.clone());
-        let handle = tokio::spawn(async move {
+        tokio::spawn(async move {
             let progress: Arc<dyn Progress> = job2.counters.clone();
             let result = syncer.run(&ds, &job2.plan, progress).await;
             {
                 let mut st = job2.state.lock().unwrap();
-                if *st == JobState::Cancelled {
-                    return;
-                }
-                match result {
-                    Ok(report) => {
-                        *st = if report.files_failed == 0 {
-                            JobState::Done
-                        } else {
-                            JobState::Failed
-                        };
+                if *st == JobState::Cancelling {
+                    *st = JobState::Cancelled;
+                    if let Ok(report) = result {
                         *job2.report.lock().unwrap() = Some(report);
                     }
-                    Err(err) => {
-                        *st = JobState::Failed;
-                        *job2.error.lock().unwrap() = Some(format!("{err:#}"));
+                } else {
+                    match result {
+                        Ok(report) => {
+                            *st = if report.files_failed == 0 {
+                                JobState::Done
+                            } else {
+                                JobState::Failed
+                            };
+                            *job2.report.lock().unwrap() = Some(report);
+                        }
+                        Err(err) => {
+                            *st = JobState::Failed;
+                            *job2.error.lock().unwrap() = Some(format!("{err:#}"));
+                        }
                     }
                 }
             }
             this.refresh_engine().await;
         });
-        *job.abort.lock().unwrap() = Some(handle.abort_handle());
         Ok(job.status())
     }
 
     /// Start jobs for plans, applying allowlist, running-job and total size cap checks.
     fn start_plans(&self, syncer: &Syncer, plans: Vec<(Dataset, SyncPlan)>) -> StartOutput {
         let mut out = StartOutput { jobs: vec![], up_to_date: vec![], skipped: vec![] };
+        // One start at a time: the cap check and the job insert must not
+        // interleave with another call's.
+        let _guard = self.start_lock.lock().unwrap_or_else(|e| e.into_inner());
         // The cap is global: bytes still pending in running jobs count too.
-        let cap = self.cfg.mcp.max_sync_gb;
-        let cap = if cap.is_finite() { cap.max(0.0) } else { 0.0 }; // defence in depth
-        let mut budget = cap - gib(self.jobs.pending_bytes());
+        let cap_bytes = cap_bytes(self.cfg.mcp.max_sync_gb);
+        let mut budget = cap_bytes as i128 - self.jobs.pending_bytes() as i128;
         for (ds, plan) in plans {
             if plan.files_to_fetch == 0 {
-                out.up_to_date.push(ds.table);
+                match &plan.access_note {
+                    Some(note) if plan.outside_plan > 0 => {
+                        out.skipped.push(format!("{}: {note}", ds.table))
+                    }
+                    _ => out.up_to_date.push(ds.table),
+                }
                 continue;
             }
             if let Err(msg) = self.check_allowed(&ds) {
                 out.skipped.push(format!("{}: {msg}", ds.table));
                 continue;
             }
-            let size = gib(plan.download_bytes);
+            let size = plan.download_bytes as i128;
             if size > budget {
                 out.skipped.push(format!(
-                    "{}: {size:.2} GiB exceeds remaining cap {:.2} GiB (mcp.max_sync_gb, minus running jobs); narrow the range",
+                    "{}: {:.3} GiB exceeds remaining cap {:.3} GiB (mcp.max_sync_gb, minus running jobs); narrow the range",
                     ds.table,
-                    budget.max(0.0)
+                    gib(plan.download_bytes),
+                    gib(budget.max(0) as u64)
                 ));
                 continue;
             }
@@ -282,6 +308,7 @@ impl MassiveServer {
 #[tool_router(router = sync_router, vis = "pub(crate)")]
 impl MassiveServer {
     #[tool(
+        annotations(title = "List remote datasets", read_only_hint = true, open_world_hint = true),
         description = "List datasets available in the Massive flat-files bucket and whether each exists locally."
     )]
     async fn list_remote_datasets(&self) -> Result<Json<RemoteDatasetsOutput>, String> {
@@ -307,6 +334,7 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(title = "Find missing days", read_only_hint = true, open_world_hint = true),
         description = "Find missing days (holes and the tail up to today) in local tables compared with \
         what is available upstream. Use backfill_start to fill them."
     )]
@@ -328,6 +356,7 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(title = "Plan a download", read_only_hint = true, open_world_hint = true),
         description = "Dry run for one dataset and date range: files and bytes to download, missing ranges. \
         Call before sync_start."
     )]
@@ -341,6 +370,13 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(
+            title = "Start a download",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
         description = "Download one dataset/date range in the background (only missing days unless force). \
         Returns job ids; poll sync_status. Refused above the configured size cap."
     )]
@@ -356,6 +392,13 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(
+            title = "Backfill missing days",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = true
+        ),
         description = "Backfill: download every missing day for local tables (or the given datasets) from \
         their first local date (or `from`) to today, as background jobs within the size cap."
     )]
@@ -370,7 +413,10 @@ impl MassiveServer {
         Ok(Json(self.start_plans(&syncer, plans)))
     }
 
-    #[tool(description = "Status of a download job, or all jobs when job_id is omitted.")]
+    #[tool(
+        annotations(title = "Download job status", read_only_hint = true, open_world_hint = false),
+        description = "Status of a download job, or all jobs when job_id is omitted."
+    )]
     async fn sync_status(
         &self,
         Parameters(a): Parameters<JobArgs>,
@@ -382,14 +428,22 @@ impl MassiveServer {
         Ok(Json(JobsOutput { jobs }))
     }
 
-    #[tool(description = "Cancel a running download job. Days already converted are kept.")]
+    #[tool(
+        annotations(
+            title = "Cancel a download job",
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true,
+            open_world_hint = false
+        ),
+        description = "Cancel a running download job. Days already converted are kept."
+    )]
     async fn sync_cancel(
         &self,
         Parameters(a): Parameters<JobArgs>,
     ) -> Result<Json<JobsOutput>, String> {
         let id = a.job_id.ok_or("job_id is required")?;
-        self.jobs.cancel(&id).ok_or_else(|| format!("no job `{id}`"))?;
-        let job = self.jobs.get(&id).expect("exists");
+        let job = self.jobs.cancel(&id).ok_or_else(|| format!("no job `{id}`"))?;
         Ok(Json(JobsOutput { jobs: vec![job.status()] }))
     }
 }

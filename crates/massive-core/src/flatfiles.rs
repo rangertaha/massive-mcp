@@ -12,7 +12,7 @@ use futures::StreamExt;
 use futures::TryStreamExt;
 use object_store::aws::AmazonS3Builder;
 use object_store::path::Path as ObjPath;
-use object_store::{GetOptions, GetRange, ObjectStore, ObjectStoreExt, RetryConfig};
+use object_store::{GetOptions, GetRange, ObjectStore, RetryConfig};
 
 use crate::config::Config;
 
@@ -116,6 +116,50 @@ impl FlatFiles {
             }
         }
         Ok(out.into_iter().collect())
+    }
+
+    /// Years available under a dataset prefix (`<prefix>/YYYY/`), ascending.
+    pub async fn years(&self, prefix: &str) -> Result<Vec<i32>> {
+        let p = ObjPath::from(format!("{prefix}/"));
+        let res = self
+            .store
+            .list_with_delimiter(Some(&p))
+            .await
+            .with_context(|| format!("listing {prefix}"))?;
+        let mut years: Vec<i32> = res
+            .common_prefixes
+            .iter()
+            .filter_map(|cp| cp.filename().and_then(|y| y.parse().ok()))
+            .collect();
+        years.sort_unstable();
+        Ok(years)
+    }
+
+    /// All daily files of one year of a dataset, sorted by date.
+    pub async fn files_in_year(&self, prefix: &str, year: i32) -> Result<Vec<RemoteFile>> {
+        let d = |m, day| NaiveDate::from_ymd_opt(year, m, day).expect("valid date");
+        self.list_range(prefix, d(1, 1), d(12, 31)).await
+    }
+
+    /// Whether the credentials may read `key`: a 1-byte ranged GET.
+    /// `Ok(false)` for "access denied" (HTTP 403); other failures are errors.
+    pub async fn can_read(&self, key: &str) -> Result<bool> {
+        let opts = GetOptions { range: Some(GetRange::Bounded(0..1)), ..Default::default() };
+        match self.store.get_opts(&ObjPath::from(key), opts).await {
+            Ok(r) => {
+                r.bytes().await.with_context(|| format!("reading {key}"))?;
+                Ok(true)
+            }
+            Err(e) if is_access_denied(&e) => Ok(false),
+            Err(e) => Err(e).with_context(|| format!("GET {key}")),
+        }
+    }
+
+    /// Cheap connectivity/credentials check: list the bucket root.
+    pub async fn ping(&self) -> Result<std::time::Duration> {
+        let t = std::time::Instant::now();
+        self.store.list_with_delimiter(None).await.context("listing the bucket")?;
+        Ok(t.elapsed())
     }
 
     /// Stream an object's bytes, resuming after connection failures with a
@@ -228,26 +272,18 @@ impl FlatFiles {
         })
         .boxed()
     }
+}
 
-    /// Stream an object to a local file.
-    pub async fn download(
-        &self,
-        key: &str,
-        dest: &std::path::Path,
-        on_bytes: &(dyn Fn(u64) + Send + Sync),
-    ) -> Result<()> {
-        use tokio::io::AsyncWriteExt;
-        let res =
-            self.store.get(&ObjPath::from(key)).await.with_context(|| format!("GET {key}"))?;
-        let mut stream = res.into_stream();
-        let mut file = tokio::fs::File::create(dest).await?;
-        while let Some(chunk) = stream.try_next().await? {
-            file.write_all(&chunk).await?;
-            on_bytes(chunk.len() as u64);
-        }
-        file.flush().await?;
-        file.sync_all().await?;
-        Ok(())
+/// Whether an object store error means "your credentials may not read this"
+/// (Massive answers HTTP 403 / AccessDenied for data outside your plan).
+/// HTTP 403 (plan doesn't include the file). object_store reports it as
+/// `PermissionDenied`; the text fallback matches only the status line and
+/// S3 error codes, never bare digits (error texts include elapsed times
+/// like "in 1.403s").
+pub fn is_access_denied(e: &object_store::Error) -> bool {
+    matches!(e, object_store::Error::PermissionDenied { .. }) || {
+        let s = e.to_string();
+        s.contains("403 Forbidden") || s.contains("<Code>AccessDenied</Code>")
     }
 }
 
@@ -262,6 +298,7 @@ pub fn date_from_key(key: &str) -> Option<NaiveDate> {
 mod tests {
     use super::*;
     use object_store::memory::InMemory;
+    use object_store::ObjectStoreExt;
     use object_store::PutPayload;
 
     /// Object store that fails reads after N bytes on the first request

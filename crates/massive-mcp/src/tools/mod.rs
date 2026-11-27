@@ -5,7 +5,9 @@
 //! so a type alias would silently drop the output schema.
 
 pub mod data;
+pub mod health;
 pub mod indicators;
+pub mod insights;
 pub mod sync;
 
 use chrono::NaiveDate;

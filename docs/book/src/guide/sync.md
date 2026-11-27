@@ -54,7 +54,10 @@ S3 GET (streamed, resumable) -> gunzip -> CSV chunks -> N parser threads
 ## Errors
 
 - **`access denied (HTTP 403)`** — your Massive plan doesn't include that
-  dataset or date range, or the file isn't published yet. Run `backfill`
-  later to retry.
+  dataset or date range, or the file isn't published yet. Run
+  `massive doctor --access` once: it records what your plan includes, and
+  from then on `sync` and `backfill` skip the days outside it (with a note
+  saying how many) instead of failing on them. History windows roll forward
+  a day at a time; re-run it after you change plans.
 - Failed days are simply missing; nothing partial is ever left in the lake.
   `massive backfill` retries them.

@@ -2,14 +2,15 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use massive_core::{Config, Engine};
+use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::{
-    Implementation, ListResourcesResult, PaginatedRequestParams, ReadResourceRequestParams,
-    ReadResourceResponse, ReadResourceResult, Resource, ResourceContents, ServerCapabilities,
-    ServerConfig,
+    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
+    ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
 };
 use rmcp::service::RequestContext;
-use rmcp::{tool_handler, ErrorData, RoleServer, ServerHandler};
+use rmcp::{prompt_handler, tool_handler, ErrorData, RoleServer, ServerHandler};
 use tokio::sync::RwLock;
 
 use crate::context;
@@ -20,17 +21,31 @@ pub struct MassiveServer {
     pub(crate) cfg: Arc<Config>,
     pub(crate) engine: Arc<RwLock<Engine>>,
     pub(crate) jobs: JobManager,
+    /// Serializes job starts (cap check + insert).
+    pub(crate) start_lock: Arc<std::sync::Mutex<()>>,
     tool_router: ToolRouter<Self>,
+    prompt_router: PromptRouter<Self>,
+    /// Static guidance plus a snapshot of the lake taken at startup.
+    instructions: Arc<String>,
 }
 
 impl MassiveServer {
     pub async fn new(cfg: Config) -> Result<Self> {
         let engine = Engine::new(&cfg).await?;
+        let instructions =
+            format!("{}\n{}", context::instructions(), context::snapshot(&engine, &cfg).await);
         Ok(Self {
             cfg: Arc::new(cfg),
             engine: Arc::new(RwLock::new(engine)),
             jobs: JobManager::default(),
-            tool_router: Self::data_router() + Self::indicators_router() + Self::sync_router(),
+            start_lock: Arc::default(),
+            tool_router: Self::data_router()
+                + Self::indicators_router()
+                + Self::insights_router()
+                + Self::sync_router()
+                + Self::health_router(),
+            prompt_router: Self::prompt_router(),
+            instructions: Arc::new(instructions),
         })
     }
 
@@ -63,11 +78,31 @@ impl MassiveServer {
 }
 
 #[tool_handler(router = self.tool_router)]
+#[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for MassiveServer {
     fn get_info(&self) -> ServerConfig {
-        ServerConfig::new(ServerCapabilities::builder().enable_tools().enable_resources().build())
-            .with_server_info(Implementation::new("massive", env!("CARGO_PKG_VERSION")))
-            .with_instructions(context::instructions())
+        ServerConfig::new(
+            ServerCapabilities::builder()
+                .enable_tools()
+                .enable_resources()
+                .enable_prompts()
+                .build(),
+        )
+        .with_server_info(Implementation::new("massive", env!("CARGO_PKG_VERSION")))
+        .with_instructions(self.instructions.as_str())
+    }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, ErrorData> {
+        Ok(ListResourceTemplatesResult::with_all_items(vec![ResourceTemplate::new(
+            context::URI_TABLE_TEMPLATE,
+            "table",
+        )
+        .with_description("One local table: columns, date coverage and sample rows")
+        .with_mime_type("text/markdown")]))
     }
 
     async fn list_resources(
@@ -88,6 +123,11 @@ impl ServerHandler for MassiveServer {
             Resource::new(context::URI_INDICATORS, "indicators")
                 .with_description("All indicator SQL functions with signatures")
                 .with_mime_type(md),
+            Resource::new(context::URI_ACCESS, "access")
+                .with_description(
+                    "Which datasets and date ranges the user's Massive plan includes (cached probe)",
+                )
+                .with_mime_type(md),
         ]))
     }
 
@@ -101,6 +141,13 @@ impl ServerHandler for MassiveServer {
             context::URI_GUIDE => context::guide(),
             context::URI_SCHEMA => context::schema(&self.engine().await).await,
             context::URI_INDICATORS => context::indicators_catalog(),
+            context::URI_ACCESS => context::access_markdown(&self.engine().await),
+            _ if uri.starts_with(context::URI_TABLE_PREFIX) => {
+                let name = &uri[context::URI_TABLE_PREFIX.len()..];
+                context::table_markdown(&self.engine().await, name)
+                    .await
+                    .map_err(|e| ErrorData::invalid_params(e, None))?
+            }
             _ => return Err(ErrorData::invalid_params(format!("unknown resource `{uri}`"), None)),
         };
         Ok(ReadResourceResult::new(vec![

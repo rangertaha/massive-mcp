@@ -372,6 +372,15 @@ impl Config {
             self.query.timeout_secs <= 7 * 24 * 3600,
             "query.timeout_secs must be at most 604800 (a week)"
         );
+        anyhow::ensure!(
+            (1..=1024).contains(&self.download.s3_jobs),
+            "download.s3_jobs must be between 1 and 1024 (got {})",
+            self.download.s3_jobs
+        );
+        anyhow::ensure!(
+            self.download.convert_jobs <= 4096,
+            "download.convert_jobs must be at most 4096; use 0 for one per CPU"
+        );
         Ok(())
     }
 

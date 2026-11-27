@@ -109,34 +109,53 @@ REST client: token bucket (plan-configurable req/s), retries with jittered backo
 - `builder.rs`: validated construction of calls (only identifiers, numbers and
   arithmetic in inputs) used by the CLI, `BarsQuery` and the MCP tools.
 
-### Adjustments
+### Adjustments (planned)
 
-`adj_factor(ticker, ts)` derived from `ref/splits.parquet`; views
-`stocks_day_adj` / `stocks_minute_adj` multiply OHLC by factor (volume inverse).
+Prices are unadjusted. Planned: splits/dividends from the REST API into
+`ref/` tables, and adjusted views (`stocks_day_adj`, …) that multiply OHLC by
+a cumulative factor (volume by the inverse).
 
 ### MCP tools (stdio)
 
-| Tool | Notes |
+20 tools in five groups, all with structured JSON input/output and published
+output schemas; tabular results are also returned as compact CSV text.
+
+| Group | Tools |
 |---|---|
-| `list_datasets` | local tables, row counts, date coverage |
-| `describe_table` | schema + sample rows |
-| `query` | read-only SQL (parser rejects non-SELECT), row cap, timeout, optional `export` to parquet/csv |
-| `list_indicators` | registry with signatures |
-| `get_bars` | typed: ticker, timeframe, range, adjusted, indicators[] |
-| `sync_start` | async job; refuses if estimated bytes > `mcp.max_sync_bytes`; dataset allowlist |
-| `sync_status` / `sync_cancel` | job control |
+| data | `list_datasets`, `describe_table`, `query` (rows / `summary` / `export`), `get_bars` |
+| indicators | `list_indicators`, `describe_indicator`, `build_indicator_sql`, `compute_indicator` |
+| insights | `market_overview`, `screen`, `analyze_tickers` |
+| downloads | `list_remote_datasets`, `find_gaps`, `sync_plan`, `sync_start`, `backfill_start`, `sync_status`, `sync_cancel` |
+| health | `doctor` (setup, connectivity, plan access), `verify_lake` |
+
+Agent context: server instructions with a live snapshot (tables, date
+ranges, plan access, download guards), resources `massive://guide`,
+`massive://schema`, `massive://indicators`, `massive://access`, the template
+`massive://table/{name}`, and prompts `market_brief`, `research_tickers`,
+`data_health`. Tools carry annotations (read-only / open-world hints);
+results carry `warnings` / `next_steps`. Guards: read-only SQL, row cap,
+timeouts, `mcp.allow_sync`, `mcp.max_sync_gb` (across running jobs),
+`mcp.sync_allowlist`, `mcp.allow_tick_data`. Details: docs site → MCP → Tools.
 
 ### CLI
 
 ```
-massive config set|show
-massive datasets [--remote]
-massive sync <dataset> --from 2024-01-01 [--to ...] [--dry-run] [--s3-jobs 8]
-massive ref sync tickers|splits|dividends
-massive query "<sql>" [--format table|csv|json|parquet] [--out file]
-massive indicators
+massive config show|path|init|set
+massive datasets [--known | --remote]
+massive sync <dataset> --from D [--to D] [--dry-run] [--force] [--jobs N]
+massive backfill [datasets…] [--from D] [--to D] [--dry-run]
+massive query "<sql>" [-f table|csv|json] [-l N] [-o file]
+massive bars <tickers…> [-t table] [-i "rsi(close,14)"]…
+massive indicators [name] [-g group] [-s text]
+massive market [--date D] [-n N];  massive screen "<cond>"… [--sort E]
+massive analyze <tickers…> [--from D] [--benchmark SPY]
+massive doctor [--access];  massive verify [--deep] [--repair]
+massive prune [--before D | --keep N] [-t T] [--drop T] [--exports] [--orphans]
+massive backup|restore <dir>;  massive storage show|move <dir>
 massive mcp
 ```
+
+Full reference: docs site → Reference → CLI (generated from `--help`).
 
 ## Why not Polars inside the binary
 
@@ -167,12 +186,24 @@ wss://socket.massive.com/<stocks|options|crypto|forex|indices>
   for sub-flush-interval freshness when the worker runs inside `massive mcp`.
 - Reconnect with backoff; gaps are recorded so a REST backfill can fill them.
 
-## Milestones
+## Status and roadmap
 
-1. **Vertical slice** (done): workspace, config, flat-file sync for stocks day + minute aggs,
-   Parquet lake, `query` CLI, MCP (list/describe/query/list_indicators), ~10 indicators,
-   CI on Linux + Windows.
-2. Trades/quotes; options; crypto/forex/indices/futures (remote discovery); sync jobs via MCP.
-3. REST reference data, splits/dividends, adjusted views, `get_bars`.
-4. Indicator library: tamcp catalog ported (done). Backfill / gap detection (done).
-5. WebSocket live worker + compaction (see above).
+Done:
+- Flat Files ingest for every asset class and granularity: streaming,
+  resumable, parallel, part files, sortedness detection, concurrency-safe
+  manifest, backfill and gap detection.
+- DataFusion engine with partition pruning, declared sort order, bloom
+  filters; read-only SQL with limits.
+- 307 indicators (tamcp catalog), SQL window functions, validated builder.
+- MCP server (20 tools, resources, guarded background jobs).
+- Backup/restore/storage move; layered config; Linux/macOS/Windows releases;
+  docs site; unit tests in CI, end-to-end tests on real data locally.
+
+Next:
+1. `massive doctor`: credentials, connectivity, disk space, and which
+   datasets/date ranges the account's plan can access; plan-aware sync.
+2. REST API: reference data, splits/dividends, adjusted views, intraday
+   (today) bars.
+3. Query scaling: bounded indicator warm-up in `get_bars`, compaction of daily
+   tables into yearly files, single computation for multi-output indicators.
+4. WebSocket live worker + compaction (see above).

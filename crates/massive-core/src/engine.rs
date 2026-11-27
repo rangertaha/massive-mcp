@@ -14,7 +14,9 @@ use datafusion::arrow::array::RecordBatch;
 use datafusion::arrow::datatypes::{DataType, SchemaRef};
 use datafusion::dataframe::DataFrameWriteOptions;
 use datafusion::datasource::file_format::parquet::ParquetFormat;
-use datafusion::datasource::listing::ListingOptions;
+use datafusion::datasource::listing::{
+    ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
+};
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::SessionStateBuilder;
@@ -73,6 +75,32 @@ pub struct Engine {
     tables: Vec<String>,
     /// Tables that failed to register: (name, error). Others stay usable.
     broken: Vec<(String, String)>,
+    /// What each registration was based on; a change re-registers the table.
+    fingerprint: Fingerprint,
+}
+
+/// Registration inputs that can change under a running server: the table
+/// set, each table's `_table.json` (sort order, columns), and — to retry
+/// broken tables after a repair or sync — the manifest's modification time.
+#[derive(Clone, Default, PartialEq, Debug)]
+struct Fingerprint {
+    tables: std::collections::BTreeMap<String, Option<String>>,
+    manifest: Option<std::time::SystemTime>,
+}
+
+impl Fingerprint {
+    fn current(lake: &Lake) -> Self {
+        let tables = lake
+            .tables()
+            .into_iter()
+            .map(|t| {
+                let meta = std::fs::read_to_string(lake.table_meta_path(&t)).ok();
+                (t, meta)
+            })
+            .collect();
+        let manifest = std::fs::metadata(lake.manifest_path()).and_then(|m| m.modified()).ok();
+        Self { tables, manifest }
+    }
 }
 
 impl Engine {
@@ -117,32 +145,28 @@ impl Engine {
         let ctx = SessionContext::new_with_state(state);
         massive_ta::register_all(&ctx);
 
-        let mut engine = Self { ctx, lake, timeout, tables: vec![], broken: vec![] };
+        let mut engine = Self {
+            ctx,
+            lake,
+            timeout,
+            tables: vec![],
+            broken: vec![],
+            fingerprint: Fingerprint::default(),
+        };
         engine.refresh().await?;
         Ok(engine)
     }
 
-    /// (Re-)register all tables found on disk (call after a sync).
+    /// (Re-)register every table found on disk.
     pub async fn refresh(&mut self) -> Result<()> {
-        for t in std::mem::take(&mut self.tables) {
-            let _ = self.ctx.deregister_table(t.as_str());
-        }
-        self.broken.clear();
-        // Each table independently: one bad table (e.g. conflicting file
-        // schemas) must not make every other table unqueryable.
-        for table in self.lake.tables() {
-            match self.register(&table).await {
-                Ok(()) => self.tables.push(table),
-                Err(e) => {
-                    tracing::warn!("table {table} unavailable: {e:#}");
-                    self.broken.push((table, format!("{e:#}")));
-                }
-            }
-        }
+        self.fingerprint = Fingerprint::default();
+        self.refresh_if_changed().await?;
         Ok(())
     }
 
-    async fn register(&self, table: &str) -> Result<()> {
+    /// Build a table's provider (lists files, infers the schema) without
+    /// touching the session, so the swap below is instant.
+    async fn provider(&self, table: &str) -> Result<Arc<ListingTable>> {
         let dir = self.lake.table_dir(table);
         let mut opts = ListingOptions::new(Arc::new(ParquetFormat::default()))
             .with_file_extension(".parquet")
@@ -159,27 +183,67 @@ impl Engine {
                 opts = opts.with_file_sort_order(vec![order]);
             }
         }
-        self.ctx
-            .register_listing_table(table, dir_url(&dir)?, opts, None, None)
-            .await
-            .with_context(|| format!("registering table {table}"))?;
-        Ok(())
+        let url = ListingTableUrl::parse(dir_path(&dir)?)?;
+        let schema = opts.infer_schema(&self.ctx.state(), &url).await?;
+        let config = ListingTableConfig::new(url).with_listing_options(opts).with_schema(schema);
+        Ok(Arc::new(ListingTable::try_new(config)?))
     }
 
-    /// Whether the set of tables on disk differs from the registered set.
+    /// Whether anything registration depends on changed on disk.
     pub fn needs_refresh(&self) -> bool {
-        let mut known: Vec<String> =
-            self.tables.iter().chain(self.broken.iter().map(|(t, _)| t)).cloned().collect();
-        known.sort();
-        self.lake.tables() != known
+        Fingerprint::current(&self.lake) != self.fingerprint
     }
 
-    /// Refresh only if the set of tables on disk changed. Returns true if refreshed.
+    /// Re-register what changed: new or removed tables, tables whose
+    /// `_table.json` changed (e.g. a sync found unsorted data — the engine
+    /// must stop trusting the old order), and broken tables after the lake
+    /// changed. Unchanged tables are untouched. Returns true if anything was
+    /// re-registered.
     pub async fn refresh_if_changed(&mut self) -> Result<bool> {
-        if !self.needs_refresh() {
+        let now = Fingerprint::current(&self.lake);
+        if now == self.fingerprint {
             return Ok(false);
         }
-        self.refresh().await?;
+        let old = std::mem::replace(&mut self.fingerprint, now.clone());
+        let manifest_changed = old.manifest != now.manifest;
+        // removed tables
+        for t in old.tables.keys().filter(|t| !now.tables.contains_key(*t)) {
+            let _ = self.ctx.deregister_table(t.as_str());
+        }
+        let was_broken: std::collections::HashSet<String> =
+            self.broken.iter().map(|(t, _)| t.clone()).collect();
+        let mut tables = vec![];
+        let mut broken = vec![];
+        for (t, meta) in &now.tables {
+            let unchanged = old.tables.get(t) == Some(meta);
+            let retry_broken = was_broken.contains(t) && manifest_changed;
+            if unchanged && !retry_broken {
+                if was_broken.contains(t) {
+                    broken.extend(self.broken.iter().filter(|(b, _)| b == t).cloned());
+                } else {
+                    tables.push(t.clone());
+                }
+                continue;
+            }
+            // Each table independently: one bad table (e.g. conflicting file
+            // schemas) must not make every other table unqueryable.
+            match self.provider(t).await {
+                Ok(p) => {
+                    let _ = self.ctx.deregister_table(t.as_str());
+                    self.ctx
+                        .register_table(t.as_str(), p)
+                        .with_context(|| format!("registering table {t}"))?;
+                    tables.push(t.clone());
+                }
+                Err(e) => {
+                    tracing::warn!("table {t} unavailable: {e:#}");
+                    let _ = self.ctx.deregister_table(t.as_str());
+                    broken.push((t.clone(), format!("{e:#}")));
+                }
+            }
+        }
+        self.tables = tables;
+        self.broken = broken;
         Ok(true)
     }
 
@@ -294,22 +358,16 @@ impl Engine {
     }
 }
 
-/// Listing-table URL for a local directory (handles Windows drive letters).
-fn dir_url(dir: &Path) -> Result<String> {
+/// Absolute directory path with a trailing separator, for
+/// [`ListingTableUrl::parse`] (which percent-encodes it and handles Windows
+/// drive letters and UNC shares).
+fn dir_path(dir: &Path) -> Result<String> {
     std::fs::create_dir_all(dir)?;
-    let abs = dir.canonicalize()?;
-    let mut s = abs.to_string_lossy().replace('\\', "/");
-    // canonicalize on Windows yields \\?\C:\...
-    if let Some(stripped) = s.strip_prefix("//?/") {
-        s = stripped.to_string();
+    let mut s = std::path::absolute(dir)?.to_string_lossy().into_owned();
+    if !s.ends_with(std::path::MAIN_SEPARATOR) {
+        s.push(std::path::MAIN_SEPARATOR);
     }
-    if !s.starts_with('/') {
-        s.insert(0, '/');
-    }
-    if !s.ends_with('/') {
-        s.push('/');
-    }
-    Ok(format!("file://{s}"))
+    Ok(s)
 }
 
 #[cfg(test)]
@@ -322,12 +380,19 @@ mod tests {
 
     async fn sample_engine() -> (tempfile::TempDir, Engine) {
         let dir = tempfile::tempdir().unwrap();
-        let lake = Lake::new(dir.path());
+        let root = dir.path().to_path_buf();
+        (dir, sample_engine_at(&root).await)
+    }
+
+    async fn sample_engine_at(root: &Path) -> Engine {
+        let lake = Lake::new(root);
+        std::fs::create_dir_all(root).unwrap();
+        let dir = root;
         let ds = catalog::resolve("stocks_day").unwrap();
         for (day, base) in [(2, 100.0), (3, 101.0), (6, 103.0)] {
             let date = NaiveDate::from_ymd_opt(2025, 1, day).unwrap();
             let ts = date.and_hms_opt(5, 0, 0).unwrap().and_utc().timestamp_nanos_opt().unwrap();
-            let src = dir.path().join(format!("{day}.csv.gz"));
+            let src = dir.join(format!("{day}.csv.gz"));
             let mut e =
                 GzEncoder::new(std::fs::File::create(&src).unwrap(), flate2::Compression::fast());
             write!(
@@ -355,8 +420,44 @@ mod tests {
             sort_known: true,
         };
         lake.save_table_meta("stocks_day", &meta).unwrap();
-        let engine = Engine::open(lake, 512, Duration::from_secs(30)).await.unwrap();
-        (dir, engine)
+        Engine::open(lake, 512, Duration::from_secs(30)).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn paths_with_url_special_characters_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = sample_engine_at(&dir.path().join("C# data %41 x")).await;
+        assert!(e.broken_tables().is_empty(), "{:?}", e.broken_tables());
+        let r = e.query("SELECT count(*) FROM stocks_day", 10).await.unwrap();
+        assert_eq!(
+            r.batches[0]
+                .column(0)
+                .as_any()
+                .downcast_ref::<datafusion::arrow::array::Int64Array>()
+                .unwrap()
+                .value(0),
+            6
+        );
+    }
+
+    #[tokio::test]
+    async fn a_changed_sort_order_is_picked_up_by_a_running_engine() {
+        let (_d, mut e) = sample_engine().await;
+        async fn sort_order(e: &Engine) -> usize {
+            let p = e.context().table_provider("stocks_day").await.unwrap();
+            p.downcast_ref::<ListingTable>().unwrap().options().file_sort_order.len()
+        }
+        assert_eq!(sort_order(&e).await, 1);
+        assert!(!e.needs_refresh());
+        // a sync found unsorted data and cleared the order on disk
+        let mut meta = e.lake().load_table_meta("stocks_day").unwrap();
+        meta.sorted_by.clear();
+        e.lake().save_table_meta("stocks_day", &meta).unwrap();
+        assert!(e.needs_refresh());
+        assert!(e.refresh_if_changed().await.unwrap());
+        assert_eq!(sort_order(&e).await, 0, "the old order must no longer be trusted");
+        assert!(!e.refresh_if_changed().await.unwrap());
+        assert_eq!(e.table_names(), ["stocks_day"]);
     }
 
     #[tokio::test]

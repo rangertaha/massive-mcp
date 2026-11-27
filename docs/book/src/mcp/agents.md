@@ -7,13 +7,54 @@ On connect, the server sends short instructions: the workflow
 filter on `date`, that timestamps are UTC and prices unadjusted, and that
 indicators are per-ticker window functions.
 
-Three resources hold the detail and can be read on demand:
+They end with a **snapshot of this lake**, so the agent can act without
+listing anything first:
+
+```text
+State at connect (call list_datasets for live numbers):
+- stocks_day: 2025-01-02..2026-11-25, 482 days, 19405412 rows
+Plan access (checked 2026-11-27; details massive://access): not in plan: us_stocks_sip/{quotes,trades}, ... Limited history: from 2021-11-26: us_stocks_sip/{day_aggs,minute_aggs}; ...
+Downloads: allowed, up to 50 GiB per request across running jobs; tick data (trades/quotes) not allowed.
+Row cap per result: 200.
+```
+
+Resources hold the detail and can be read on demand:
 
 | Resource | Content |
 |---|---|
 | `massive://guide` | Data model, performance rules, indicator usage with examples, download workflow |
 | `massive://schema` | Live list of local tables, columns and date coverage |
 | `massive://indicators` | Every indicator SQL function with its signature |
+| `massive://access` | Which datasets and date ranges the user's plan includes |
+| `massive://table/{name}` | One table (template): columns, coverage, five sample rows |
+
+## Built-in prompts
+
+Clients that support MCP prompts (e.g. as slash commands) offer three
+ready-made workflows. Each tells the agent which tools to call, in what
+order, and how to present the answer:
+
+| Prompt | Arguments | Does |
+|---|---|---|
+| `market_brief` | `date`, `table` | Market overview plus oversold / overbought RSI screens for one day |
+| `research_tickers` | `tickers` (comma-separated), `from` | `analyze_tickers` plus latest technicals (RSI, SMA 50/200, MACD) per ticker |
+| `data_health` | — | `doctor`, `verify_lake`, `find_gaps`, and what to fix |
+
+## Structured results
+
+- Every tool has an input schema (with ranges and limits, e.g. `top` ≤ 100)
+  and an output schema. Statuses and kinds are enums (`ok` / `warn` /
+  `fail`, `full` / `limited` / `none`, `missing` / `orphan` / …).
+- Tools carry MCP **annotations**: a title, and whether they are read-only,
+  idempotent, or reach the network. Clients can auto-approve the read-only
+  ones and ask before downloads.
+- Results explain themselves: `warnings` say why a result may be empty or
+  incomplete (too little history for an indicator, missing days), and
+  `next_steps` say what to do (narrow a truncated query, export it, loosen a
+  screen, re-probe plan access).
+- Errors are tool errors with the fix in the message, e.g. *"no data for
+  2026-11-22 in `stocks_day` (not a trading day, or not downloaded); the
+  latest earlier day is 2026-11-20"*.
 
 ## Prompts that work well
 
