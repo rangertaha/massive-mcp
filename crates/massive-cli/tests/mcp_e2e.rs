@@ -141,6 +141,20 @@ fn tools_and_queries_on_real_data() {
     // the instructions carry a live snapshot of the lake and the guards
     assert!(mcp.instructions.contains("stocks_day:"), "{}", mcp.instructions);
     assert!(mcp.instructions.contains("Downloads:"), "{}", mcp.instructions);
+    // ... and what the data covers (US markets; crypto/forex global; proxies)
+    assert!(mcp.instructions.contains("US markets only"), "{}", mcp.instructions);
+    let guide = mcp.request("resources/read", json!({"uri": "massive://guide"}));
+    let guide = guide["contents"][0]["text"].as_str().unwrap().to_string();
+    assert!(guide.contains("## Coverage") && guide.contains("EWJ"), "{guide}");
+    let (_, sc) = mcp.ok("list_remote_datasets", json!({}));
+    assert!(sc["coverage"].as_str().unwrap().contains("US markets only"));
+    let ds = sc["datasets"].as_array().unwrap();
+    let stocks = ds.iter().find(|d| d["prefix"] == "us_stocks_sip/day_aggs_v1").unwrap();
+    assert_eq!(
+        (stocks["asset_class"].as_str(), stocks["market"].as_str()),
+        (Some("stocks"), Some("us"))
+    );
+    assert!(ds.iter().any(|d| d["asset_class"] == "forex" && d["market"] == "global"));
 
     // prompts
     let prompts = mcp.request("prompts/list", json!({}))["prompts"].as_array().unwrap().clone();

@@ -77,10 +77,59 @@ pub struct PlanOutput {
     pub access_note: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetClass {
+    Stocks,
+    Options,
+    Indices,
+    Futures,
+    Crypto,
+    Forex,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Market {
+    /// US exchanges / US-listed instruments only.
+    Us,
+    /// Worldwide (crypto, forex).
+    Global,
+    Other,
+}
+
+/// Asset class and market of a Flat Files prefix, e.g. `us_stocks_sip/day_aggs_v1`.
+pub(crate) fn classify(prefix: &str) -> (AssetClass, Market) {
+    let root = prefix.split('/').next().unwrap_or(prefix);
+    let market = if root.starts_with("us_") {
+        Market::Us
+    } else if root.starts_with("global_") {
+        Market::Global
+    } else {
+        Market::Other
+    };
+    let class = [
+        ("stocks", AssetClass::Stocks),
+        ("options", AssetClass::Options),
+        ("indices", AssetClass::Indices),
+        ("futures", AssetClass::Futures),
+        ("crypto", AssetClass::Crypto),
+        ("forex", AssetClass::Forex),
+    ]
+    .into_iter()
+    .find(|(k, _)| root.contains(k))
+    .map_or(AssetClass::Other, |(_, c)| c);
+    (class, market)
+}
+
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RemoteDataset {
     pub prefix: String,
     pub table: String,
+    pub asset_class: AssetClass,
+    /// `us`: US exchanges only; `global`: worldwide.
+    pub market: Market,
     /// Whether this table already exists locally.
     pub local: bool,
 }
@@ -88,7 +137,16 @@ pub struct RemoteDataset {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RemoteDatasetsOutput {
     pub datasets: Vec<RemoteDataset>,
+    /// What the catalog does and doesn't cover (read before telling a user
+    /// that data for some market exists or doesn't).
+    pub coverage: String,
 }
+
+pub(crate) const COVERAGE: &str = "Stocks, options, indices and futures are US markets only \
+(futures include global underlyings traded on CME/CBOT/NYMEX/COMEX); crypto and forex are \
+global. No non-US exchange listings or indices (e.g. LSE, TSE, FTSE 100, Nikkei 225, DAX): \
+for those, use US-listed ADRs or country ETFs (EWJ, FXI, EWG, EWU, VGK, INDA), currency \
+pairs or futures as proxies, and tell the user they are proxies.";
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct GapsArgs {
@@ -309,7 +367,9 @@ impl MassiveServer {
 impl MassiveServer {
     #[tool(
         annotations(title = "List remote datasets", read_only_hint = true, open_world_hint = true),
-        description = "List datasets available in the Massive flat-files bucket and whether each exists locally."
+        description = "List datasets available in the Massive flat-files bucket and whether each exists locally. \
+        Stocks, options, indices and futures are US markets only; crypto and forex are global. There is no \
+        non-US exchange data: use US-listed ADRs/ETFs as proxies for other markets."
     )]
     async fn list_remote_datasets(&self) -> Result<Json<RemoteDatasetsOutput>, String> {
         let syncer = Syncer::new(&self.cfg).map_err(e)?;
@@ -327,10 +387,11 @@ impl MassiveServer {
                     .find(|d| d.prefix == prefix)
                     .map(|d| d.table.clone())
                     .unwrap_or_else(|| catalog::table_for_prefix(&prefix));
-                RemoteDataset { local: local.contains(&table), prefix, table }
+                let (asset_class, market) = classify(&prefix);
+                RemoteDataset { local: local.contains(&table), asset_class, market, prefix, table }
             })
             .collect();
-        Ok(Json(RemoteDatasetsOutput { datasets }))
+        Ok(Json(RemoteDatasetsOutput { datasets, coverage: COVERAGE.to_string() }))
     }
 
     #[tool(
@@ -464,5 +525,20 @@ impl MassiveServer {
             to,
             force: a.force,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_prefixes() {
+        assert_eq!(classify("us_stocks_sip/day_aggs_v1"), (AssetClass::Stocks, Market::Us));
+        assert_eq!(classify("us_futures_cme/minute_aggs_v1"), (AssetClass::Futures, Market::Us));
+        assert_eq!(classify("global_forex/quotes_v1"), (AssetClass::Forex, Market::Global));
+        assert_eq!(classify("global_crypto/trades_v1"), (AssetClass::Crypto, Market::Global));
+        assert_eq!(classify("us_indices/values_v1"), (AssetClass::Indices, Market::Us));
+        assert_eq!(classify("eu_bonds/x"), (AssetClass::Other, Market::Other));
     }
 }
