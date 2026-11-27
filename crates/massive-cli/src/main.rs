@@ -44,6 +44,18 @@ enum Command {
     Bars(commands::query::BarsArgs),
     /// List technical indicators (SQL window functions).
     Indicators(commands::indicators::IndicatorsArgs),
+    /// Market overview for a day: gainers, losers, most active, unusual volume.
+    Market(commands::market::MarketArgs),
+    /// Screen the whole market by indicator conditions.
+    Screen(commands::market::ScreenArgs),
+    /// Returns, volatility, drawdown, beta and correlation for tickers.
+    Analyze(commands::analyze::AnalyzeArgs),
+    /// Check keys, connectivity, storage, lake and plan access.
+    Doctor(commands::doctor::DoctorArgs),
+    /// Free disk space: delete old days, tables, exports, leftovers.
+    Prune(commands::prune::PruneArgs),
+    /// Check the lake's integrity (and --repair it).
+    Verify(commands::verify::VerifyArgs),
     /// Mirror the lake to a backup dir (e.g. external drive).
     Backup(commands::storage::MirrorArgs),
     /// Restore the lake from a backup dir.
@@ -90,6 +102,12 @@ async fn main() -> Result<()> {
         Command::Query(a) => commands::query::run(a, &cfg).await,
         Command::Bars(a) => commands::query::run_bars(a, &cfg).await,
         Command::Indicators(a) => commands::indicators::run(a),
+        Command::Market(a) => commands::market::run_market(a, &cfg).await,
+        Command::Screen(a) => commands::market::run_screen(a, &cfg).await,
+        Command::Analyze(a) => commands::analyze::run(a, &cfg).await,
+        Command::Doctor(a) => commands::doctor::run(a, &cfg).await,
+        Command::Verify(a) => commands::verify::run(a, &cfg).await,
+        Command::Prune(a) => commands::prune::run(a, &cfg),
         Command::Backup(a) => commands::storage::backup(a, &cfg),
         Command::Restore(a) => commands::storage::restore(a, &cfg),
         Command::Storage(c) => commands::storage::storage(c, &cfg, data_dir_overridden),

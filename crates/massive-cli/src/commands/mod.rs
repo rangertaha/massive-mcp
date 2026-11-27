@@ -1,12 +1,17 @@
 //! One module per subcommand.
 
+pub mod analyze;
 pub mod backfill;
 pub mod config;
 pub mod datasets;
+pub mod doctor;
 pub mod indicators;
+pub mod market;
+pub mod prune;
 pub mod query;
 pub mod storage;
 pub mod sync;
+pub mod verify;
 
 use chrono::NaiveDate;
 

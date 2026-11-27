@@ -160,6 +160,13 @@ impl Lake {
     pub fn load_manifest(&self) -> Result<Manifest> {
         let p = self.manifest_path();
         if !p.exists() {
+            // An interrupted replace (Windows: target removed, rename failed)
+            // leaves the complete new manifest in its temp file: use it
+            // rather than an empty manifest, which would re-download all.
+            if let Some(m) = recover_tmp(&p) {
+                tracing::warn!("{} was missing; recovered it from a temp copy", p.display());
+                return Ok(m);
+            }
             return Ok(Manifest::default());
         }
         let s = std::fs::read_to_string(&p)?;
@@ -196,6 +203,26 @@ pub fn unique_tmp(path: &Path) -> PathBuf {
         .unwrap_or(0);
     let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     path.with_file_name(format!("{name}.{}-{n}-{nanos}.tmp", std::process::id()))
+}
+
+/// Newest parseable `<manifest>.<…>.tmp` left next to a missing manifest.
+fn recover_tmp(path: &Path) -> Option<Manifest> {
+    let name = path.file_name()?.to_str()?.to_string();
+    let mut tmps: Vec<(std::time::SystemTime, PathBuf)> = std::fs::read_dir(path.parent()?)
+        .ok()?
+        .flatten()
+        .filter(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            n.starts_with(&format!("{name}.")) && n.ends_with(".tmp")
+        })
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    tmps.sort();
+    tmps.into_iter().rev().find_map(|(_, p)| {
+        let m = serde_json::from_str(&std::fs::read_to_string(&p).ok()?).ok()?;
+        let _ = std::fs::rename(&p, path);
+        Some(m)
+    })
 }
 
 /// Write to a unique temp file next to `path`, then rename it over `path`.
@@ -326,6 +353,31 @@ impl Manifest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_manifest_is_recovered_from_its_temp_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let lake = Lake::new(dir.path());
+        let d = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        let mut m = Manifest::default();
+        m.insert(
+            "t",
+            d,
+            ManifestEntry {
+                key: "k".into(),
+                etag: None,
+                remote_size: 1,
+                rows: 7,
+                parquet_bytes: 1,
+                converted_at: Utc::now(),
+            },
+        );
+        let tmp = unique_tmp(&lake.manifest_path());
+        std::fs::create_dir_all(tmp.parent().unwrap()).unwrap();
+        std::fs::write(&tmp, serde_json::to_vec(&m).unwrap()).unwrap();
+        assert_eq!(lake.load_manifest().unwrap().get("t", d).unwrap().rows, 7);
+        assert!(lake.manifest_path().exists() && !tmp.exists());
+    }
 
     #[test]
     fn concurrent_manifest_updates_lose_nothing() {

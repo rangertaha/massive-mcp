@@ -43,7 +43,8 @@ pub struct ListDatasetsOutput {
 pub struct DescribeTableArgs {
     /// Table name from list_datasets, e.g. `stocks_day`.
     pub table: String,
-    /// Number of sample rows from the latest date (default 5, max 50).
+    /// Number of sample rows from the latest date (default 5).
+    #[schemars(range(min = 0, max = 50))]
     pub sample_rows: Option<usize>,
 }
 
@@ -77,6 +78,8 @@ pub struct QueryOutput {
     pub result: Option<Table>,
     /// Absolute path of the exported file, when `export` was set.
     pub export_path: Option<String>,
+    /// Suggestions, e.g. how to get the rest of a truncated result.
+    pub next_steps: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -110,11 +113,14 @@ pub struct GetBarsOutput {
     /// The SQL that was executed (reuse/modify it with the query tool).
     pub sql: String,
     pub result: Table,
+    /// Suggestions, e.g. how to get the rest of a truncated result.
+    pub next_steps: Vec<String>,
 }
 
 #[tool_router(router = data_router, vis = "pub(crate)")]
 impl MassiveServer {
     #[tool(
+        annotations(title = "List local tables", read_only_hint = true, open_world_hint = false),
         description = "List local tables with columns, row/file counts, size and date coverage."
     )]
     async fn list_datasets(&self) -> Result<Json<ListDatasetsOutput>, String> {
@@ -148,6 +154,8 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(title = "Describe a table", read_only_hint = true, open_world_hint = false),
+
         description = "Show a table's columns and sample rows from its latest date.",
         output_schema = schema_for_output::<DescribeTableOutput>()
     )]
@@ -180,6 +188,8 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(title = "Run SQL", read_only_hint = true, open_world_hint = false),
+
         description = "Run read-only DataFusion SQL over the lake. Text output is CSV. Indicators are \
         window functions (see massive://guide, list_indicators). Results are capped (max_rows); \
         set `summary` for per-column min/max/mean/last over ALL rows, or `export` to write the \
@@ -198,6 +208,7 @@ impl MassiveServer {
                 mode: "export".into(),
                 result: None,
                 export_path: Some(path.display().to_string()),
+                next_steps: vec![],
             };
             return compact_result(&out, &format!("exported to {}", path.display()), None);
         }
@@ -212,11 +223,15 @@ impl MassiveServer {
         let r = engine.query(&sql, max).await.map_err(|e| format!("{e:#}"))?;
         let table = Table::from_result(&r).map_err(|e| format!("{e:#}"))?;
         let summary = format!("{mode}: {}", table_summary(&table));
-        let out = QueryOutput { mode: mode.into(), result: Some(table), export_path: None };
+        let next_steps = truncated_steps(&table);
+        let out =
+            QueryOutput { mode: mode.into(), result: Some(table), export_path: None, next_steps };
         compact_result(&out, &summary, out.result.as_ref())
     }
 
     #[tool(
+        annotations(title = "Bars with indicators", read_only_hint = true, open_world_hint = false),
+
         description = "OHLCV bars for tickers with technical indicators computed per ticker \
         (structured specs, validated). Text output is CSV plus the SQL used. Set `summary` for \
         one row per ticker (rows, last values, min/max/mean of every column) instead of bars.",
@@ -252,9 +267,28 @@ impl MassiveServer {
         } else {
             format!("rows: {}\nsql: {sql}", table_summary(&table))
         };
-        let out = GetBarsOutput { mode: mode.into(), sql, result: table };
+        let mut next_steps = truncated_steps(&table);
+        if table.row_count == 0 {
+            next_steps.push(
+                "No bars: check the tickers and dates with describe_table or find_gaps \
+                 (the days may not be downloaded)."
+                    .to_string(),
+            );
+        }
+        let out = GetBarsOutput { mode: mode.into(), sql, result: table, next_steps };
         compact_result(&out, &text, Some(&out.result))
     }
+}
+
+fn truncated_steps(t: &Table) -> Vec<String> {
+    if !t.truncated {
+        return vec![];
+    }
+    vec![format!(
+        "Only the first {} rows are shown: aggregate in SQL, set `summary: true` for \
+         statistics over all rows, or `export` the full result to a file.",
+        t.row_count
+    )]
 }
 
 /// Output columns (name, type) of a query without running it.

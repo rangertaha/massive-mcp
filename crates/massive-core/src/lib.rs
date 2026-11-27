@@ -11,16 +11,22 @@
 //! - [`sync`]      plan/run with bounded concurrency and progress events
 //! - [`engine`]    DataFusion session, read-only SQL, exports
 
+pub mod access;
+pub mod analysis;
 pub mod analytics;
 pub mod backup;
 pub mod catalog;
 pub mod config;
 pub mod convert;
+pub mod doctor;
 pub mod engine;
 pub mod flatfiles;
 pub mod format;
 pub mod lake;
+pub mod prune;
+pub mod screens;
 pub mod sync;
+pub mod verify;
 
 pub use datafusion;
 

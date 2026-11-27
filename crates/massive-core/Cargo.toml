@@ -21,6 +21,8 @@ dirs.workspace = true
 tracing.workspace = true
 flate2.workspace = true
 tokio-util.workspace = true
+fs4.workspace = true
+reqwest.workspace = true
 bytes.workspace = true
 
 [dev-dependencies]

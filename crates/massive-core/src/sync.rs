@@ -44,6 +44,11 @@ pub struct SyncPlan {
     pub files_to_fetch: usize,
     pub files_up_to_date: usize,
     pub download_bytes: u64,
+    /// Days skipped because the account's plan can't read them (from the
+    /// cached `massive doctor --access` probe).
+    pub outside_plan: usize,
+    /// Explanation when days were skipped for plan reasons.
+    pub access_note: Option<String>,
     /// All dates available remotely in the range (sorted).
     #[serde(skip)]
     pub remote_dates: Vec<NaiveDate>,
@@ -133,7 +138,32 @@ impl Syncer {
     }
 
     pub async fn plan(&self, req: &SyncRequest) -> Result<SyncPlan> {
-        let remote = self.ff.list_range(&req.dataset.prefix, req.from, req.to).await?;
+        let mut remote = self.ff.list_range(&req.dataset.prefix, req.from, req.to).await?;
+        // Skip what the plan can't read (known from a cached access probe).
+        let (mut outside_plan, mut access_note) = (0, None);
+        if let Some(report) = crate::access::load(&self.lake) {
+            let today = Utc::now().date_naive();
+            match report.first_readable(&req.dataset.prefix, today) {
+                Some(crate::access::FirstReadable::Never) => {
+                    outside_plan = remote.len();
+                    remote.clear();
+                    access_note =
+                        Some(format!("{} is not included in your Massive plan (per `massive doctor --access`; re-run it after changing plans)", req.dataset.table));
+                }
+                Some(crate::access::FirstReadable::From(first)) => {
+                    let before = remote.len();
+                    remote.retain(|f| f.date >= first);
+                    outside_plan = before - remote.len();
+                    if outside_plan > 0 {
+                        access_note = Some(format!(
+                            "your plan's history for {} starts {first}; {outside_plan} earlier day(s) skipped (re-run `massive doctor --access` after changing plans)",
+                            req.dataset.table
+                        ));
+                    }
+                }
+                None => {}
+            }
+        }
         let manifest = self.lake.load_manifest()?;
         let total = remote.len();
         let remote_dates: Vec<NaiveDate> = remote.iter().map(|f| f.date).collect();
@@ -157,6 +187,8 @@ impl Syncer {
             files_up_to_date: total - files.len(),
             download_bytes: files.iter().map(|f| f.size).sum(),
             files,
+            outside_plan,
+            access_note,
             remote_dates,
         })
     }
@@ -178,6 +210,10 @@ impl Syncer {
                     (self.clone(), ds.clone(), tmp.clone(), cpu.clone(), progress.clone());
                 async move {
                     let date = file.date;
+                    if this.cancel.load(AtomicOrdering::Relaxed) {
+                        // don't start new files once cancelled
+                        return (date, Err(anyhow::anyhow!("cancelled")));
+                    }
                     let r = this.sync_one(&ds, &file, &tmp, cpu, progress.as_ref()).await;
                     match &r {
                         Ok(e) => progress.event(SyncEvent::FileDone { date, rows: e.rows }),
@@ -258,6 +294,16 @@ impl Syncer {
             // CPU slots are held until the conversion really ends, even if the
             // async side is aborted.
             let _permits = permits;
+            // Staging is removed on every exit path of the conversion itself
+            // (error, cancel, or the async side being dropped); after a
+            // successful install the path no longer exists.
+            struct Cleanup(std::path::PathBuf);
+            impl Drop for Cleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let _cleanup = Cleanup(staging.clone());
             let lock = || crate::lake::FileLock::acquire(&lake.manifest_lock_path());
             let check_prefix = |meta: &Option<crate::lake::TableMeta>| -> Result<()> {
                 if let Some(m) = meta {

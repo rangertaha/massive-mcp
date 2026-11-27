@@ -1,7 +1,10 @@
 # MCP tools
 
 All tools take structured JSON arguments and return structured JSON
-(`structuredContent`, with a published output schema). Tabular results are
+(`structuredContent`, with a published output schema). Every tool is
+annotated (title; read-only / idempotent / open-world hints), and results
+include `warnings` and `next_steps` where an answer may be empty, partial or
+truncated. See also [prompts and resources](agents.md). Tabular results are
 also returned as compact **CSV text**, which is what agents usually read —
 about 40% fewer tokens than JSON rows. Errors are returned as tool errors the
 agent can act on, e.g. *"unknown indicator `rsx`; did you mean: rsi"*.
@@ -46,6 +49,19 @@ parentheses only.
 | `build_indicator_sql` | `indicators`, `partition_by`, `order_by`, `table` | Exact SQL expressions to embed in a query |
 | `compute_indicator` | `name`, `inputs` (arrays), `params` | Output series and last values for data you pass in (no table needed) |
 
+## Market and analysis
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `market_overview` | `table`, `date`, `top`, `min_price`, `min_volume` | Top gainers, losers, most active (dollar volume), unusual volume (vs 20-day average) for one day |
+| `screen` | `conditions`, `table`, `date`, `sort`, `descending`, `min_price`, `min_volume`, `limit` | Tickers meeting every condition on the day, with one column per indicator, plus the SQL used |
+| `analyze_tickers` | `tickers`, `from`, `to`, `table`, `benchmark`, `periods_per_year` | Return, annualized return, volatility, Sharpe, max drawdown with dates, best and worst day, beta, correlation matrix, notes (such as split-like moves) |
+
+`screen` conditions are strings such as `"rsi(close, 14) < 30"` or
+`"close > sma(close, 200) AND volume > 1e6"`. They are parsed, not pasted
+into SQL: only columns, indicator calls, numbers, `+ - * /`, comparisons and
+`AND`/`OR`/`NOT` are accepted.
+
 ## Downloads
 
 | Tool | Arguments | Returns |
@@ -57,3 +73,14 @@ parentheses only.
 | `backfill_start` | `datasets`, `from`, `to` | Background jobs filling every gap in local tables |
 | `sync_status` | `job_id` (optional) | Progress: files, bytes, rows, errors |
 | `sync_cancel` | `job_id` | Cancels a job; finished days are kept |
+
+Plans carry `outside_plan` and `access_note` when days were skipped because
+the account's Massive plan can't read them (known after `doctor` with
+`probe_access`).
+
+## Health
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `doctor` | `probe_access` | Status of config, keys, connectivity, data dir, disk, lake; per dataset whether the plan has full, limited (from a date) or no access |
+| `verify_lake` | `deep` | Integrity issues (missing, unreadable, row mismatch, orphan, temp files) with a repair hint. Read-only |

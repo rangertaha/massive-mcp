@@ -18,6 +18,13 @@ Commands:
   query       Run read-only SQL against the lake
   bars        OHLCV bars with indicators for one or more tickers
   indicators  List technical indicators (SQL window functions)
+  market      Market overview for a day: gainers, losers, most active, unusual
+              volume
+  screen      Screen the whole market by indicator conditions
+  analyze     Returns, volatility, drawdown, beta and correlation for tickers
+  doctor      Check keys, connectivity, storage, lake and plan access
+  prune       Free disk space: delete old days, tables, exports, leftovers
+  verify      Check the lake's integrity (and --repair it)
   backup      Mirror the lake to a backup dir (e.g. external drive)
   restore     Restore the lake from a backup dir
   storage     Show or move the data dir (e.g. onto an external drive)
@@ -197,6 +204,171 @@ Options:
       --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
                              `massive_core=debug` [default: warn]
   -s, --search <SEARCH>      Substring search on name or description
+  -h, --help                 Print help
+```
+
+## massive market
+
+```text
+Market overview for a day: gainers, losers, most active, unusual volume
+
+Usage: massive market [OPTIONS]
+
+Options:
+      --data-dir <DATA_DIR>
+          Override the lake directory (MASSIVE_DATA_DIR is read via the config)
+      --date <DATE>
+          Day to report (default: latest in the table)
+      --log <LOG>
+          Log level filter (also RUST_LOG), e.g. `info`, `massive_core=debug`
+          [default: warn]
+  -t, --table <TABLE>
+          Daily aggregate table [default: stocks_day]
+  -n, --top <TOP>
+          Rows per list [default: 10]
+      --min-price <MIN_PRICE>
+          Ignore tickers below this price [default: 1]
+      --min-volume <MIN_VOLUME>
+          Ignore tickers below this volume [default: 100000]
+  -f, --format <FORMAT>
+          [default: table]
+  -h, --help
+          Print help
+```
+
+## massive screen
+
+```text
+Screen the whole market by indicator conditions
+
+Usage: massive screen [OPTIONS] <CONDITIONS>...
+
+Arguments:
+  <CONDITIONS>...  Conditions that must all hold, e.g. "rsi(close,14) < 30"
+                   "close > sma(close,200)". Columns, indicators, numbers, + - *
+                   /, comparisons, AND/OR/NOT
+
+Options:
+      --data-dir <DATA_DIR>
+          Override the lake directory (MASSIVE_DATA_DIR is read via the config)
+      --date <DATE>
+          Day to screen (default: latest in the table)
+      --log <LOG>
+          Log level filter (also RUST_LOG), e.g. `info`, `massive_core=debug`
+          [default: warn]
+  -t, --table <TABLE>
+          [default: stocks_day]
+      --sort <SORT>
+          Sort by a column or indicator, e.g. "rsi(close,14)"
+      --desc
+          Sort descending
+  -n, --limit <LIMIT>
+          Max rows [default: 50]
+      --min-price <MIN_PRICE>
+          [default: 1]
+      --min-volume <MIN_VOLUME>
+          [default: 100000]
+  -f, --format <FORMAT>
+          [default: table]
+      --show-sql
+          Print the generated SQL
+  -h, --help
+          Print help
+```
+
+## massive analyze
+
+```text
+Returns, volatility, drawdown, beta and correlation for tickers
+
+Usage: massive analyze [OPTIONS] <TICKERS>...
+
+Arguments:
+  <TICKERS>...  Tickers, e.g. AAPL MSFT NVDA
+
+Options:
+      --data-dir <DATA_DIR>
+          Override the lake directory (MASSIVE_DATA_DIR is read via the config)
+      --from <FROM>
+          
+      --log <LOG>
+          Log level filter (also RUST_LOG), e.g. `info`, `massive_core=debug`
+          [default: warn]
+      --to <TO>
+          
+  -t, --table <TABLE>
+          Daily table to use [default: stocks_day]
+      --benchmark <BENCHMARK>
+          Benchmark for beta ("none" to skip) [default: SPY]
+      --periods-per-year <PERIODS_PER_YEAR>
+          Bars per year for annualizing (252 stocks, 365 crypto) [default: 252]
+      --json
+          Print the full result as JSON
+  -h, --help
+          Print help
+```
+
+## massive doctor
+
+```text
+Check keys, connectivity, storage, lake and plan access
+
+Usage: massive doctor [OPTIONS]
+
+Options:
+      --access               Also check which datasets and date ranges your plan
+                             can read (about 15 small requests per dataset); the
+                             result is cached and used by sync
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --json                 Print the full report as JSON
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -h, --help                 Print help
+```
+
+## massive verify
+
+```text
+Check the lake's integrity (and --repair it)
+
+Usage: massive verify [OPTIONS]
+
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --deep                 Read every Parquet footer (row counts, corruption).
+                             Slower
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+      --repair               Re-download every day with a problem
+  -y, --yes                  Don't ask before repairing
+  -h, --help                 Print help
+```
+
+## massive prune
+
+```text
+Free disk space: delete old days, tables, exports, leftovers
+
+Usage: massive prune [OPTIONS]
+
+Options:
+      --before <BEFORE>      Delete days before this date (YYYY-MM-DD)
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --keep <DAYS>          Keep only the last N days (calendar days, counted
+                             from today)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -t, --table <TABLE>        Limit --before/--keep to this table (repeatable;
+                             default: all tables)
+      --drop <TABLE>         Delete a whole table (repeatable)
+      --orphans              Delete days on disk that the manifest doesn't know
+                             (see `verify`)
+      --exports              Delete query exports (the exports/ dir)
+      --dry-run              Show what would be deleted, delete nothing
+  -y, --yes                  Don't ask for confirmation
   -h, --help                 Print help
 ```
 

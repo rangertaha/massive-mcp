@@ -67,6 +67,12 @@ massive config set --user s3_secret_key YOUR_SECRET_ACCESS_KEY
 massive config set --user api_key       YOUR_API_KEY
 ```
 
+Check the setup, and see which datasets your plan includes:
+
+```sh
+massive doctor --access
+```
+
 Download data and query it:
 
 ```sh
@@ -75,6 +81,16 @@ massive bars AAPL MSFT -i "rsi(close,14)" -i "bbands(close,20)"
 massive query "SELECT ticker, close FROM stocks_day
                WHERE date = DATE '2025-06-02' ORDER BY volume DESC LIMIT 5"
 massive backfill            # keep every table up to date
+```
+
+Market views and analysis:
+
+```sh
+massive market                                   # gainers, losers, most active
+massive screen "rsi(close,14) < 30" "close > sma(close,200)"
+massive analyze AAPL MSFT NVDA --from 2025-01-01 # return, risk, beta, correlation
+massive verify --deep                            # check the lake's integrity
+massive prune --keep 730 --dry-run               # free space: keep two years
 ```
 
 Connect an AI agent:

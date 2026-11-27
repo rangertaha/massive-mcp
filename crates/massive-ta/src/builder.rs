@@ -283,6 +283,11 @@ impl Call {
         self.def
     }
 
+    /// Explicitly set value of parameter `k` (by position), if any.
+    pub fn param_value(&self, k: usize) -> Option<f64> {
+        self.params.get(k).copied().flatten()
+    }
+
     /// Bind a series input (e.g. `values`, `high`, `b`) to a column/expression.
     pub fn input(mut self, name: &str, expr: &str) -> Result<Self, Error> {
         let Some(k) = self.def.inputs.iter().position(|i| *i == name) else {
@@ -410,9 +415,25 @@ impl Call {
         let mut name = self.function_name();
         for (k, input) in self.inputs.iter().enumerate() {
             let default = default_input(self.def.inputs[k]).unwrap_or("");
-            if input != default && is_ident(input) {
-                name.push('_');
+            if input == default {
+                continue;
+            }
+            name.push('_');
+            if is_ident(input) {
                 name.push_str(&input.to_ascii_lowercase());
+            } else {
+                // expression input: readable words plus a short stable hash,
+                // so `(high+low)/2` and `(high-low)/2` get different columns
+                let words: Vec<String> = input
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|w| !w.is_empty())
+                    .map(|w| w.to_ascii_lowercase())
+                    .collect();
+                let mut h: u32 = 0x811c_9dc5; // FNV-1a
+                for b in input.bytes().filter(|b| !b.is_ascii_whitespace()) {
+                    h = (h ^ b as u32).wrapping_mul(0x0100_0193);
+                }
+                name.push_str(&format!("{}_x{:04x}", words.join("_"), h & 0xffff));
             }
         }
         if let Some(last) = self.params.iter().rposition(|p| p.is_some()) {
@@ -533,6 +554,12 @@ mod tests {
         assert_eq!(c.column_name(), "bbands_upper_5_1p5");
         let d = Call::new("rsi").unwrap().input("values", "open").unwrap();
         assert_eq!(d.column_name(), "rsi_open");
+        let mid = Call::new("rsi").unwrap().input("values", "(high+low)/2").unwrap().column_name();
+        let rng = Call::new("rsi").unwrap().input("values", "(high-low)/2").unwrap().column_name();
+        assert!(mid.starts_with("rsi_high_low_2_x"), "{mid}");
+        assert_ne!(mid, rng);
+        let spaced = Call::new("rsi").unwrap().input("values", "(high + low) / 2").unwrap();
+        assert_eq!(spaced.column_name(), mid, "whitespace doesn't matter");
         assert_eq!(
             Call::new("rsi").unwrap().param("period", 14.0).unwrap().column_name(),
             "rsi_14"

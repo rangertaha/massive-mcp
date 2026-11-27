@@ -8,12 +8,13 @@ use chrono::{DateTime, Utc};
 use massive_core::sync::{Progress, SyncEvent, SyncPlan, SyncReport};
 use rmcp::schemars::{self, JsonSchema};
 use serde::Serialize;
-use tokio::task::AbortHandle;
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
     Running,
+    /// Cancel requested; in-flight files are being stopped.
+    Cancelling,
     Done,
     Failed,
     Cancelled,
@@ -55,9 +56,7 @@ pub struct Job {
     pub state: Mutex<JobState>,
     pub report: Mutex<Option<SyncReport>>,
     pub error: Mutex<Option<String>>,
-    pub abort: Mutex<Option<AbortHandle>>,
-    /// Stops the syncer's in-flight conversions (aborting the task alone
-    /// wouldn't stop blocking work already running).
+    /// Stops the syncer: no new files, in-flight conversions end early.
     pub cancel_flag: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
@@ -79,6 +78,11 @@ pub struct JobStatus {
 }
 
 impl Job {
+    /// Running or still stopping: holds its table and counts against the cap.
+    pub fn is_busy(&self) -> bool {
+        matches!(*self.state.lock().unwrap(), JobState::Running | JobState::Cancelling)
+    }
+
     pub fn status(&self) -> JobStatus {
         let c = &self.counters;
         JobStatus {
@@ -112,18 +116,12 @@ impl JobManager {
     /// and inserted under one lock, so two concurrent calls can't both start.
     pub fn create_if_idle(&self, plan: SyncPlan) -> Result<Arc<Job>, Arc<Job>> {
         let mut jobs = self.jobs.lock().unwrap();
-        if let Some(j) = jobs
-            .values()
-            .find(|j| j.plan.table == plan.table && *j.state.lock().unwrap() == JobState::Running)
-        {
+        if let Some(j) = jobs.values().find(|j| j.plan.table == plan.table && j.is_busy()) {
             return Err(j.clone());
         }
         // keep the map bounded: drop the oldest finished jobs
-        let finished: Vec<String> = jobs
-            .values()
-            .filter(|j| *j.state.lock().unwrap() != JobState::Running)
-            .map(|j| j.id.clone())
-            .collect();
+        let finished: Vec<String> =
+            jobs.values().filter(|j| !j.is_busy()).map(|j| j.id.clone()).collect();
         if finished.len() > MAX_FINISHED_JOBS {
             let mut by_age: Vec<(DateTime<Utc>, String)> =
                 finished.iter().map(|id| (jobs[id].started, id.clone())).collect();
@@ -141,7 +139,6 @@ impl JobManager {
             state: Mutex::new(JobState::Running),
             report: Mutex::new(None),
             error: Mutex::new(None),
-            abort: Mutex::new(None),
             cancel_flag: Mutex::new(None),
         });
         jobs.insert(job.id.clone(), job.clone());
@@ -152,7 +149,7 @@ impl JobManager {
     pub fn pending_bytes(&self) -> u64 {
         self.all()
             .iter()
-            .filter(|j| *j.state.lock().unwrap() == JobState::Running)
+            .filter(|j| j.is_busy())
             .map(|j| j.plan.download_bytes.saturating_sub(j.counters.bytes.load(Ordering::Relaxed)))
             .sum()
     }
@@ -165,25 +162,21 @@ impl JobManager {
         self.jobs.lock().unwrap().values().cloned().collect()
     }
 
-    /// True if a running job already targets `table`.
-    pub fn running_for(&self, table: &str) -> Option<Arc<Job>> {
-        self.all()
-            .into_iter()
-            .find(|j| j.plan.table == table && *j.state.lock().unwrap() == JobState::Running)
-    }
-
-    pub fn cancel(&self, id: &str) -> Option<JobState> {
+    /// Request cancellation. The job stops starting files and its running
+    /// conversions stop at their next check; it stays `cancelling` (and keeps
+    /// blocking a new job on the same table) until that work has really ended,
+    /// so two jobs never write the same days.
+    pub fn cancel(&self, id: &str) -> Option<Arc<Job>> {
         let job = self.get(id)?;
-        let mut st = job.state.lock().unwrap();
-        if *st == JobState::Running {
-            if let Some(f) = job.cancel_flag.lock().unwrap().as_ref() {
-                f.store(true, Ordering::SeqCst);
+        {
+            let mut st = job.state.lock().unwrap();
+            if *st == JobState::Running {
+                if let Some(f) = job.cancel_flag.lock().unwrap().as_ref() {
+                    f.store(true, Ordering::SeqCst);
+                }
+                *st = JobState::Cancelling;
             }
-            if let Some(h) = job.abort.lock().unwrap().take() {
-                h.abort();
-            }
-            *st = JobState::Cancelled;
         }
-        Some(*st)
+        Some(job)
     }
 }

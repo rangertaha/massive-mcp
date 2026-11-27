@@ -158,6 +158,7 @@ fn default_column(input: &str) -> Option<String> {
 #[tool_router(router = indicators_router, vis = "pub(crate)")]
 impl MassiveServer {
     #[tool(
+        annotations(title = "List indicators", read_only_hint = true, open_world_hint = false),
         description = "List technical indicators (filter by group or search). Each is usable in get_bars \
         specs, as SQL window functions, and via compute_indicator."
     )]
@@ -189,6 +190,11 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(
+            title = "Describe an indicator",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
         description = "Inputs, parameters (with defaults), outputs, SQL signatures and an example for one indicator."
     )]
     async fn describe_indicator(
@@ -240,6 +246,7 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(title = "Build indicator SQL", read_only_hint = true, open_world_hint = false),
         description = "Turn structured indicator specs into exact, validated SQL window expressions \
         to embed in your own query."
     )]
@@ -276,6 +283,11 @@ impl MassiveServer {
     }
 
     #[tool(
+        annotations(
+            title = "Compute an indicator",
+            read_only_hint = true,
+            open_world_hint = false
+        ),
         description = "Compute an indicator on arrays you provide (no table needed), like a TA library call. \
         Returns every output series and its last value."
     )]

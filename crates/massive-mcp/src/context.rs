@@ -4,13 +4,177 @@
 //! - `massive://guide`       how to use the server well (workflow, conventions, examples)
 //! - `massive://schema`      live tables, columns and date coverage
 //! - `massive://indicators`  full indicator catalog with SQL signatures
+//! - `massive://access`      what the user's Massive plan includes (cached probe)
+//! - `massive://table/{name}` one table: columns, coverage, sample rows (template)
+//!
+//! The initialize instructions also carry a live snapshot (tables, date
+//! ranges, plan access, what the agent may download), so an agent can act
+//! without first listing anything.
 
-use massive_core::Engine;
+use massive_core::access::{self, Access};
+use massive_core::analytics::quote_ident;
+use massive_core::{Config, Engine};
 use massive_ta::sql::functions;
 
 pub const URI_GUIDE: &str = "massive://guide";
 pub const URI_SCHEMA: &str = "massive://schema";
 pub const URI_INDICATORS: &str = "massive://indicators";
+pub const URI_ACCESS: &str = "massive://access";
+pub const URI_TABLE_PREFIX: &str = "massive://table/";
+pub const URI_TABLE_TEMPLATE: &str = "massive://table/{name}";
+
+/// Live state at connect time, appended to the instructions (kept short).
+pub async fn snapshot(engine: &Engine, cfg: &Config) -> String {
+    let mut out = String::from("\nState at connect (call list_datasets for live numbers):\n");
+    match engine.tables().await {
+        Ok(t) if !t.is_empty() => {
+            for t in t.iter().take(30) {
+                let c = &t.coverage;
+                let range = match (c.first_date, c.last_date) {
+                    (Some(a), Some(b)) => format!("{a}..{b}"),
+                    _ => "-".into(),
+                };
+                out.push_str(&format!(
+                    "- {}: {range}, {} days, {} rows\n",
+                    t.name, c.files, c.rows
+                ));
+            }
+            if t.len() > 30 {
+                out.push_str(&format!("- ... {} more tables\n", t.len() - 30));
+            }
+        }
+        Ok(_) => out.push_str("- no local data yet (find_gaps / sync_plan / sync_start)\n"),
+        Err(e) => out.push_str(&format!("- tables unavailable: {e:#}\n")),
+    }
+    for (name, err) in engine.broken_tables() {
+        out.push_str(&format!(
+            "- {name}: UNAVAILABLE ({})\n",
+            err.chars().take(120).collect::<String>()
+        ));
+    }
+    match access::load(engine.lake()) {
+        Some(r) => {
+            // compact: `us_futures_cme/{quotes,trades}`, grouped by start date
+            fn group<'a>(names: impl Iterator<Item = &'a str>) -> String {
+                let mut by_root: std::collections::BTreeMap<&str, Vec<&str>> = Default::default();
+                for n in names {
+                    let (root, kind) = n.split_once('/').unwrap_or((n, ""));
+                    by_root.entry(root).or_default().push(kind.trim_end_matches("_v1"));
+                }
+                by_root
+                    .iter()
+                    .map(|(root, k)| {
+                        if k.len() == 1 {
+                            format!("{root}/{}", k[0])
+                        } else {
+                            format!("{root}/{{{}}}", k.join(","))
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            }
+            let none = group(
+                r.datasets
+                    .iter()
+                    .filter(|d| matches!(d.access, Access::None))
+                    .map(|d| d.prefix.as_str()),
+            );
+            let mut by_date: std::collections::BTreeMap<String, Vec<&str>> = Default::default();
+            for d in &r.datasets {
+                if let Access::Window { first_readable, .. } = &d.access {
+                    by_date.entry(first_readable.to_string()).or_default().push(d.prefix.as_str());
+                }
+            }
+            let limited: Vec<String> = by_date
+                .iter()
+                .map(|(date, names)| format!("from {date}: {}", group(names.iter().copied())))
+                .collect();
+            out.push_str(&format!(
+                "Plan access (checked {}; details {URI_ACCESS}): not in plan: {}. Limited history: {}.\n",
+                r.checked_at.format("%Y-%m-%d"),
+                if none.is_empty() { "none".to_string() } else { none },
+                if limited.is_empty() { "none".to_string() } else { limited.join("; ") },
+            ));
+        }
+        None => out.push_str("Plan access: unknown (doctor with probe_access=true checks it).\n"),
+    }
+    let m = &cfg.mcp;
+    out.push_str(&if m.allow_sync {
+        format!(
+            "Downloads: allowed, up to {} GiB per request across running jobs{}{}.\n",
+            m.max_sync_gb,
+            if m.allow_tick_data { "" } else { "; tick data (trades/quotes) not allowed" },
+            if m.sync_allowlist.is_empty() {
+                String::new()
+            } else {
+                format!("; only {}", m.sync_allowlist.join(", "))
+            }
+        )
+    } else {
+        "Downloads: disabled for agents (mcp.allow_sync = false); ask the user to run `massive sync`.\n"
+            .to_string()
+    });
+    out.push_str(&format!("Row cap per result: {}.\n", cfg.query.max_rows));
+    out
+}
+
+/// `massive://access`: the cached plan-access probe.
+pub fn access_markdown(engine: &Engine) -> String {
+    let Some(r) = access::load(engine.lake()) else {
+        return "# Plan access\n\nUnknown: call the `doctor` tool with `probe_access: true` \
+                (about 10 s) to check which datasets and date ranges the plan includes.\n"
+            .into();
+    };
+    let mut out = format!(
+        "# Plan access\n\nChecked {}. History windows roll forward daily; sync plans skip \
+         days outside them (`outside_plan`).\n\n| dataset | access | from |\n|---|---|---|\n",
+        r.checked_at.format("%Y-%m-%d %H:%M UTC")
+    );
+    for d in &r.datasets {
+        let (kind, from) = match &d.access {
+            Access::Full => ("full", d.first_file.map(|x| x.to_string()).unwrap_or_default()),
+            Access::Window { first_readable, .. } => ("limited", first_readable.to_string()),
+            Access::None => ("not in plan", String::new()),
+            Access::Empty => ("empty", String::new()),
+            Access::Unknown { error } => ("unknown", error.clone()),
+        };
+        out.push_str(&format!("| {} | {kind} | {from} |\n", d.prefix));
+    }
+    out
+}
+
+/// `massive://table/{name}`: columns, coverage and a few sample rows.
+pub async fn table_markdown(engine: &Engine, name: &str) -> Result<String, String> {
+    if !engine.table_names().iter().any(|t| t == name) {
+        return Err(format!(
+            "unknown table `{name}`; available: {}",
+            engine.table_names().join(", ")
+        ));
+    }
+    let cols = engine.columns(name).await.map_err(|e| format!("{e:#}"))?;
+    let cov =
+        engine.lake().load_manifest().map(|m| m.coverage(name)).map_err(|e| format!("{e:#}"))?;
+    let mut out = format!(
+        "# {name}\n\n{} days, {} rows, {} .. {}\n\n## Columns\n",
+        cov.files,
+        cov.rows,
+        cov.first_date.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+        cov.last_date.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+    );
+    for (n, t) in &cols {
+        out.push_str(&format!("- {n}: {t}\n"));
+    }
+    let t = quote_ident(name);
+    let sql = format!("SELECT * FROM {t} WHERE date = (SELECT max(date) FROM {t}) LIMIT 5");
+    if let Ok(r) = engine.query(&sql, 5).await {
+        if let Ok(tb) = crate::types::Table::from_result(&r) {
+            out.push_str("\n## Sample (latest day, CSV)\n```csv\n");
+            out.push_str(&tb.to_csv());
+            out.push_str("```\n");
+        }
+    }
+    Ok(out)
+}
 
 /// Sent at initialize; kept short (resources hold the detail).
 pub fn instructions() -> String {
@@ -18,10 +182,15 @@ pub fn instructions() -> String {
         "Local market-data lake (Massive / Polygon.io flat files) queried with DataFusion SQL, \
 plus {} technical indicators.\n\
 Workflow: list_datasets -> (find_gaps / sync_plan / sync_start to download or backfill) -> \
-get_bars with structured indicator specs, or query with SQL.\n\
+get_bars with structured indicator specs, or query with SQL. Whole-market: market_overview, \
+screen; multi-ticker stats: analyze_tickers. Setup/403 problems: doctor; data integrity: verify_lake.\n\
 Rules: always filter on `date` (DATE partition column); timestamps are UTC; prices are \
 unadjusted; indicators are window functions computed per ticker in time order.\n\
-Read resource {URI_GUIDE} for conventions and examples, {URI_INDICATORS} for the catalog.",
+Read resource {URI_GUIDE} for conventions and examples, {URI_INDICATORS} for the catalog, \
+{URI_TABLE_TEMPLATE} for one table, {URI_ACCESS} for the plan. Prompts market_brief, \
+research_tickers and data_health walk through common tasks.\n\
+Every result is structured (structuredContent); tabular ones also come as CSV text. Read \
+`warnings` and `next_steps` in results: they explain empty or partial answers.",
         massive_ta::registry().len()
     )
 }
@@ -67,6 +236,14 @@ Two ways:
 - Candlestick patterns (cdl*) return 100 (bullish), -100 (bearish) or 0.
 - compute_indicator runs any indicator on arrays you pass in (no table needed).
 
+## Market views and analysis
+- market_overview: gainers, losers, most active, unusual volume for one day.
+- screen: tickers matching conditions on one day, e.g.
+  {"conditions":["rsi(close, 14) < 30","close > sma(close, 200)"],"sort":"rsi(close, 14)"}
+  Conditions use columns, indicator calls, numbers, + - * /, comparisons, AND/OR/NOT.
+- analyze_tickers: return, volatility, Sharpe, drawdown, beta vs SPY, correlations.
+  Returns are fractions (0.12 = +12%), price-only (unadjusted).
+
 ## Downloading / backfilling
 - list_remote_datasets: what exists upstream.
 - find_gaps: missing days per local table (holes and the tail up to today).
@@ -74,6 +251,8 @@ Two ways:
 - backfill_start: fill every gap in local tables (or chosen ones) in the background.
 - Downloads are capped by config (mcp.max_sync_gb) and may be disabled (mcp.allow_sync).
 - Flat files for a trading day appear ~11:00 ET the next day.
+- Plans limit datasets and history (HTTP 403 "not entitled"). doctor with probe_access=true
+  shows exactly what the plan includes and makes sync plans skip the rest (outside_plan).
 "#
     .to_string()
 }

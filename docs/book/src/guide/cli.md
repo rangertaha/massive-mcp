@@ -22,8 +22,13 @@ full text is in the [CLI reference](../reference/cli.md).
 massive config set --user s3_access_key  YOUR_ACCESS_KEY_ID
 massive config set --user s3_secret_key  YOUR_SECRET_ACCESS_KEY
 massive config set --user api_key        YOUR_API_KEY
-massive datasets --remote | head          # proves the keys work
+massive doctor --access                   # keys, disk, lake, and what your plan includes
 ```
+
+`doctor` prints one line per check (`[ ok ]`, `[warn]`, `[FAIL]`) and exits
+non-zero if any check fails. `--access` probes every dataset (about 10
+seconds) and caches which datasets and history your plan can read; `sync` and
+`backfill` then skip days outside the plan instead of failing on them.
 
 ## Build up history
 
@@ -58,24 +63,53 @@ massive query "SELECT max(date) FROM stocks_day"
 massive query -f csv -l 0 "SELECT DISTINCT ticker FROM stocks_day WHERE date = DATE '2026-11-25'" | tail -n +2 | wc -l
 ```
 
+## Market overview
+
+```sh
+massive market                    # latest day in stocks_day
+massive market --date 2026-11-25 -n 5 --min-volume 1e6
+massive market -t crypto_day --min-price 0
+```
+
+Four lists: top gainers and losers (change vs the previous close), most
+active (dollar volume) and unusual volume (volume ÷ its prior 20-day
+average). `--min-price` (default 1) and `--min-volume` (default 100 000)
+leave out penny stocks and illiquid names.
+
 ## Screens
 
 ```sh
-# biggest gainers on a day
-massive query "SELECT ticker, round(100 * (close / open - 1), 2) AS pct
-               FROM stocks_day WHERE date = DATE '2026-11-25' AND volume > 1e6
-               ORDER BY pct DESC LIMIT 10"
+# oversold names in an uptrend, most oversold first
+massive screen "rsi(close,14) < 30" "close > sma(close,200)" --sort "rsi(close,14)"
 
-# oversold large caps: RSI(14) < 30 on the latest day
-massive query "SELECT ticker, close, rsi FROM (
-                 SELECT ticker, date, close, volume,
-                        rsi(close, 14) OVER (PARTITION BY ticker ORDER BY window_start) AS rsi
-                 FROM stocks_day WHERE date >= DATE '2026-06-01')
-               WHERE date = DATE '2026-11-25' AND rsi < 30 AND volume > 5e6
-               ORDER BY rsi"
+# MACD crossing up with heavy volume, on a given day
+massive screen "macd_histogram(close) > 0" "volume > 2 * 1e6" --date 2026-11-25
+
+# see the SQL it runs (to adapt with `massive query`)
+massive screen "cci(high,low,close,20) < -100" --show-sql
 ```
 
-Keep long queries in files: `massive query - < screens/oversold.sql`.
+Every condition must hold. A condition may use the table's columns,
+indicator calls (see `massive indicators`), numbers, `+ - * /`, comparisons
+and `AND`/`OR`/`NOT`. Each indicator adds a column to the output. Indicators
+warm up on enough earlier history automatically (about twice the longest
+period), so the dates you need must be in the lake.
+
+For anything else, write SQL: `massive query - < screens/oversold.sql`.
+
+## Compare tickers
+
+```sh
+massive analyze AAPL MSFT NVDA --from 2025-01-01
+massive analyze X:BTCUSD X:ETHUSD -t crypto_day --periods-per-year 365 --benchmark none
+massive analyze AAPL --json       # every statistic, machine-readable
+```
+
+Per ticker: total and annualized return, annualized volatility, Sharpe
+(zero risk-free rate), maximum drawdown, and beta against `--benchmark`
+(default `SPY`, which must be in the same table). Two or more tickers also
+get a correlation matrix of daily returns. Prices are unadjusted, so a
+split shows up as a huge one-day move; `analyze` flags such days in a note.
 
 ## Charts and research
 
@@ -106,6 +140,36 @@ massive indicators -g volatility        # browse a group
 massive indicators -s "moving average"  # search
 massive indicators supertrend           # inputs, params, outputs, SQL
 ```
+
+## Check the lake
+
+```sh
+massive verify            # fast: every recorded day has its files
+massive verify --deep     # also read every Parquet footer and compare row counts
+massive verify --repair   # re-download whatever is missing or damaged
+```
+
+`verify` reports days that are in the manifest without files, unreadable
+(corrupt or truncated) files, row-count mismatches, partitions the manifest
+doesn't know (orphans), and leftovers of interrupted runs in `tmp/`. It exits
+non-zero when it finds a problem. Run it after copying a lake by hand or
+after a disk scare.
+
+## Free disk space
+
+```sh
+massive prune                          # leftovers of interrupted runs only
+massive prune --keep 730 --dry-run     # what keeping two years would free
+massive prune --before 2024-01-01 -t stocks_minute
+massive prune --drop options_minute    # delete a whole table
+massive prune --exports --orphans      # query exports, untracked days
+```
+
+`prune` always shows what it will delete and asks first (`-y` skips the
+question, `--dry-run` only shows). Without flags it removes only temp
+leftovers older than an hour, never a running sync's files. Pruned days are
+removed from the manifest too, so `backfill` won't download them again; it
+only fills holes after a table's first local day.
 
 ## Manage storage
 

@@ -20,6 +20,8 @@ struct Mcp {
     stdin: ChildStdin,
     lines: mpsc::Receiver<String>,
     next_id: u64,
+    /// `instructions` from initialize.
+    instructions: String,
 }
 
 impl Mcp {
@@ -42,13 +44,15 @@ impl Mcp {
                 }
             }
         });
-        let mut mcp = Self { child, stdin, lines, next_id: 0 };
+        let mut mcp = Self { child, stdin, lines, next_id: 0, instructions: String::new() };
         let init = mcp.request(
             "initialize",
             json!({"protocolVersion": "2025-06-18", "capabilities": {},
                    "clientInfo": {"name": "e2e", "version": "0"}}),
         );
         assert_eq!(init["serverInfo"]["name"], "massive");
+        mcp.instructions = init["instructions"].as_str().unwrap_or_default().to_string();
+        assert!(init["capabilities"]["prompts"].is_object(), "{init}");
         mcp.send(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
         mcp
     }
@@ -119,11 +123,48 @@ fn tools_and_queries_on_real_data() {
 
     // every tool publishes an output schema
     let tools = mcp.request("tools/list", json!({}))["tools"].as_array().unwrap().clone();
-    assert_eq!(tools.len(), 15);
+    assert_eq!(tools.len(), 20);
     assert!(tools.iter().all(|t| t["outputSchema"].is_object()));
+    // ... and annotations: read-only tools are marked, downloads are not
+    let tool = |n: &str| tools.iter().find(|t| t["name"] == n).unwrap().clone();
+    for t in &tools {
+        assert!(t["annotations"]["title"].is_string(), "{}", t["name"]);
+    }
+    assert_eq!(tool("query")["annotations"]["readOnlyHint"], true);
+    assert_eq!(tool("sync_start")["annotations"]["readOnlyHint"], false);
+    assert_eq!(tool("sync_start")["annotations"]["openWorldHint"], true);
+    // constrained inputs and enum outputs are in the schemas
+    assert_eq!(tool("market_overview")["inputSchema"]["properties"]["top"]["maximum"], 100);
+    let doctor = tool("doctor")["outputSchema"].to_string();
+    assert!(doctor.contains("\"warn\"") && doctor.contains("\"limited\""), "{doctor}");
+
+    // the instructions carry a live snapshot of the lake and the guards
+    assert!(mcp.instructions.contains("stocks_day:"), "{}", mcp.instructions);
+    assert!(mcp.instructions.contains("Downloads:"), "{}", mcp.instructions);
+
+    // prompts
+    let prompts = mcp.request("prompts/list", json!({}))["prompts"].as_array().unwrap().clone();
+    let names: Vec<&str> = prompts.iter().map(|p| p["name"].as_str().unwrap()).collect();
+    assert_eq!(names.len(), 3, "{names:?}");
+    for n in ["market_brief", "research_tickers", "data_health"] {
+        assert!(names.contains(&n), "{names:?}");
+    }
+    let p = mcp.request(
+        "prompts/get",
+        json!({"name": "research_tickers", "arguments": {"tickers": "aapl, msft"}}),
+    );
+    let text = p["messages"][0]["content"]["text"].as_str().unwrap();
+    assert!(text.contains(r#"["AAPL", "MSFT"]"#) && text.contains("analyze_tickers"), "{text}");
 
     // agent context resources
-    assert_eq!(mcp.request("resources/list", json!({}))["resources"].as_array().unwrap().len(), 3);
+    assert_eq!(mcp.request("resources/list", json!({}))["resources"].as_array().unwrap().len(), 4);
+    let tpl = mcp.request("resources/templates/list", json!({}));
+    assert_eq!(tpl["resourceTemplates"][0]["uriTemplate"], "massive://table/{name}");
+    let t = mcp.request("resources/read", json!({"uri": "massive://table/stocks_day"}));
+    let t = t["contents"][0]["text"].as_str().unwrap();
+    assert!(t.contains("## Columns") && t.contains("window_start") && t.contains("```csv"), "{t}");
+    let a = mcp.request("resources/read", json!({"uri": "massive://access"}));
+    assert!(a["contents"][0]["text"].as_str().unwrap().contains("Plan access"));
     let schema = mcp.request("resources/read", json!({"uri": "massive://schema"}));
     assert!(schema["contents"][0]["text"].as_str().unwrap().contains("stocks_day"));
 
@@ -145,6 +186,7 @@ fn tools_and_queries_on_real_data() {
         mcp.ok("query", json!({"sql": "SELECT ticker FROM stocks_day", "max_rows": 1_000_000}));
     assert_eq!(sc["result"]["row_count"], 200);
     assert_eq!(sc["result"]["truncated"], true);
+    assert!(sc["next_steps"][0].as_str().unwrap().contains("export"), "{sc}");
 
     // summary over ALL rows
     let (_, sc) =
@@ -173,6 +215,70 @@ fn tools_and_queries_on_real_data() {
 
     let (_, sc) = mcp.ok("describe_table", json!({"table": "stocks_day", "sample_rows": 2}));
     assert_eq!(sc["sample"]["row_count"], 2);
+
+    // market overview: gainers sorted down, losers up, all four lists filled
+    let (text, sc) = mcp.ok("market_overview", json!({"date": WEEK[4], "top": 3}));
+    assert_eq!(sc["date"], WEEK[4]);
+    assert_eq!(sc["prev_date"], WEEK[3]);
+    // a day without data is an error naming the nearest earlier day
+    let (err, msg, _) = mcp.call("market_overview", json!({"date": "2026-11-22"}));
+    assert!(err && msg.contains(WEEK[4]), "{msg}");
+    for list in ["gainers", "losers", "most_active"] {
+        assert_eq!(sc[list]["row_count"], 3, "{list}: {text}");
+    }
+    // a week of history is too little for relative volume: empty, and said so
+    assert_eq!(sc["unusual_volume"]["row_count"], 0);
+    assert!(sc["warnings"][0].as_str().unwrap().contains("10 earlier"), "{sc}");
+    let pct = |l: &str, i: usize| sc[l]["rows"][i]["change_pct"].as_f64().unwrap();
+    assert!(pct("gainers", 0) >= pct("gainers", 2) && pct("losers", 0) <= pct("losers", 2));
+    assert!(pct("gainers", 2) > pct("losers", 2));
+
+    // screen == the same condition in plain SQL
+    let (_, sc) = mcp.ok(
+        "screen",
+        json!({"conditions": ["close > sma(close, 3)"], "date": WEEK[4],
+               "min_price": 0, "min_volume": 0, "limit": 200}),
+    );
+    let want = env.int(&format!(
+        "SELECT count(*) FROM (SELECT date, close,
+             sma(close, 3) OVER (PARTITION BY ticker ORDER BY window_start) AS s FROM stocks_day)
+         WHERE date = DATE '{}' AND close > s",
+        WEEK[4]
+    ));
+    assert_eq!(sc["result"]["row_count"].as_i64().unwrap(), want.min(200));
+    assert!(sc["sql"].as_str().unwrap().contains("sma(close, 3)"));
+    // only a week of history: long indicators come with a warning
+    let (_, sc) =
+        mcp.ok("screen", json!({"conditions": ["close > sma(close, 50)"], "date": WEEK[4]}));
+    assert_eq!(sc["result"]["row_count"], 0);
+    assert!(sc["warnings"][0].as_str().unwrap().contains("history"), "{sc}");
+    assert!(!sc["next_steps"].as_array().unwrap().is_empty());
+    let (err, text, _) = mcp.call("screen", json!({"conditions": ["close > 1; DROP TABLE x"]}));
+    assert!(err && text.contains("unexpected"), "{text}");
+
+    // analyze_tickers: total return from the real closes; AAPL vs itself
+    let (_, sc) =
+        mcp.ok("analyze_tickers", json!({"tickers": ["AAPL", "MSFT"], "benchmark": "AAPL"}));
+    let s0 = &sc["stats"][0];
+    assert_eq!(s0["ticker"], "AAPL");
+    assert_eq!(s0["bars"], 5);
+    let want = closes[4] / closes[0] - 1.0;
+    assert!((s0["total_return"].as_f64().unwrap() - want).abs() < 1e-12, "{s0}");
+    assert!((s0["beta"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert_eq!(sc["correlation"][0][0], 1.0);
+    assert!(sc["correlation"][0][1].as_f64().unwrap().abs() <= 1.0);
+
+    // health tools
+    let (_, sc) = mcp.ok("verify_lake", json!({"deep": true}));
+    assert_eq!(sc["ok"], true, "{sc}");
+    assert_eq!(sc["days"], 5);
+    assert_eq!(sc["rows"], total);
+    let (_, sc) = mcp.ok("doctor", json!({}));
+    assert!(["ok", "warn"].contains(&sc["status"].as_str().unwrap()), "{sc}");
+    let checks = sc["checks"].as_array().unwrap();
+    let status = |n: &str| checks.iter().find(|c| c["name"] == n).unwrap()["status"].clone();
+    assert_eq!(status("flat files connection"), "ok");
+    assert_eq!(status("lake"), "ok");
 }
 
 #[test]
@@ -251,6 +357,9 @@ fn agent_errors_are_tool_errors_not_crashes() {
         ),
         ("sync_start", json!({"dataset": "stocks_trades", "from": "2025-01-06"}), "tick data"),
         ("list_remote_datasets", json!({}), "access key"),
+        ("market_overview", json!({}), "unknown table"),
+        ("screen", json!({"conditions": ["rsi(close) < 30"]}), "unknown table"),
+        ("analyze_tickers", json!({"tickers": ["AAPL"]}), "unknown table"),
     ];
     for (tool, args, expect) in cases {
         let (err, text, _) = mcp.call(tool, args.clone());

@@ -294,3 +294,184 @@ fn config_commands() {
     assert!(ok(&["config", "show"]).contains("max_rows = 200"));
     assert_eq!(run(&["config", "set", "nope.key", "1"]).status.code(), Some(1));
 }
+
+#[test]
+#[ignore = "end-to-end: real Massive data; run with --ignored"]
+fn market_screen_and_analyze_on_real_data() {
+    let env = Env::new();
+    env.sync("stocks_day", WEEK[0], WEEK[4]);
+
+    let m = env.ok(&["market", "--date", WEEK[4], "-n", "3", "-f", "csv"]);
+    for title in ["Top gainers", "Top losers", "Most active", "Unusual volume"] {
+        assert!(m.contains(title), "{m}");
+    }
+    assert!(m.matches("ticker,close,change_pct").count() >= 3, "{m}");
+
+    // screen matches the same condition written in SQL
+    let out = env.ok(&[
+        "screen",
+        "close > open",
+        "volume > 1000000",
+        "--date",
+        WEEK[4],
+        "-n",
+        "10000",
+        "-f",
+        "csv",
+    ]);
+    let want = env.int(&format!(
+        "SELECT count(*) FROM stocks_day WHERE date = DATE '{}' AND close > open
+           AND volume > 1000000 AND close >= 1",
+        WEEK[4]
+    ));
+    assert_eq!(out.lines().skip(1).count() as i64, want);
+    // with an indicator, sorted by it
+    let out = env.ok(&[
+        "screen",
+        "rsi(close,3) > 0",
+        "--date",
+        WEEK[4],
+        "--sort",
+        "rsi(close,3)",
+        "--desc",
+        "-n",
+        "5",
+        "-f",
+        "csv",
+    ]);
+    let rsi: Vec<f64> =
+        out.lines().skip(1).map(|l| l.rsplit(',').next().unwrap().parse().unwrap()).collect();
+    assert_eq!(rsi.len(), 5);
+    assert!(rsi.windows(2).all(|w| w[0] >= w[1]), "{rsi:?}");
+    let err = env.fails(&["screen", "close > 1; DROP TABLE stocks_day"]);
+    assert!(err.contains("unexpected"), "{err}");
+    let err = env.fails(&["screen", "rsx(close) < 3"]);
+    assert!(err.contains("did you mean"), "{err}");
+
+    // analyze: total return equals last/first close
+    let closes: Vec<f64> = env
+        .rows("SELECT close FROM stocks_day WHERE ticker = 'AAPL' ORDER BY window_start")
+        .into_iter()
+        .map(|r| r[0].parse().unwrap())
+        .collect();
+    let json: serde_json::Value =
+        serde_json::from_str(&env.ok(&["analyze", "AAPL", "MSFT", "--json"])).unwrap();
+    let aapl = &json["stats"][0];
+    assert_eq!(aapl["bars"], 5);
+    let want = closes[4] / closes[0] - 1.0;
+    assert!((aapl["total_return"].as_f64().unwrap() - want).abs() < 1e-12, "{aapl}");
+    assert!(aapl["beta"].is_number(), "SPY is in stocks_day: {aapl}");
+    assert_eq!(json["tickers"], serde_json::json!(["AAPL", "MSFT"]));
+    let table = env.ok(&["analyze", "AAPL", "MSFT"]);
+    assert!(table.contains("correlation of daily returns"), "{table}");
+    assert!(table.lines().all(|l| l.chars().count() <= 80), "80 columns:\n{table}");
+}
+
+#[test]
+#[ignore = "end-to-end: real Massive data; run with --ignored"]
+fn verify_finds_and_repairs_damage() {
+    let env = Env::new();
+    env.sync("stocks_day", WEEK[0], WEEK[2]);
+    let rows = env.int("SELECT count(*) FROM stocks_day");
+    assert!(env.ok(&["verify", "--deep"]).contains("no problems found"));
+
+    // remove one day's files, corrupt another's
+    let gone = env.partition("stocks_day", WEEK[0]);
+    std::fs::remove_dir_all(&gone).unwrap();
+    let bad = env.partition("stocks_day", WEEK[1]);
+    for f in std::fs::read_dir(&bad).unwrap().flatten() {
+        std::fs::write(f.path(), b"garbage").unwrap();
+    }
+    let out = env.run(&["verify", "--deep"]);
+    assert_eq!(out.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("missing") && text.contains(WEEK[0]), "{text}");
+    assert!(text.contains("unreadable") && text.contains(WEEK[1]), "{text}");
+
+    let fixed = env.ok(&["verify", "--repair", "-y"]);
+    assert!(fixed.contains("repaired"), "{fixed}");
+    assert_eq!(env.int("SELECT count(*) FROM stocks_day"), rows);
+    assert!(env.ok(&["verify", "--deep"]).contains("no problems found"));
+}
+
+#[test]
+#[ignore = "end-to-end: real Massive data; run with --ignored"]
+fn doctor_and_plan_aware_sync() {
+    let env = Env::new();
+    let out = env.ok(&["doctor"]);
+    assert!(out.contains("[ ok ] flat files connection"), "{out}");
+    assert!(out.contains("plan access"), "{out}");
+
+    let json: serde_json::Value =
+        serde_json::from_str(&env.ok(&["doctor", "--access", "--json"])).unwrap();
+    assert_eq!(json["access_probed"], true);
+    assert!(env.data.join("state/access.json").exists(), "probe is cached");
+    let datasets = json["access"]["datasets"].as_array().unwrap();
+    assert!(datasets.len() > 10, "{datasets:?}");
+    let stocks =
+        datasets.iter().find(|d| d["prefix"] == "us_stocks_sip/day_aggs_v1").expect("stocks day");
+    // the latest stock days are readable on every plan that has stocks
+    assert!(["full", "window"].contains(&stocks["access"]["kind"].as_str().unwrap()), "{stocks}");
+
+    // If history is limited, a sync before it skips those days with a note
+    // instead of failing on HTTP 403.
+    if let Some(first) = stocks["access"]["first_readable"].as_str() {
+        let first = ymd(first);
+        let (from, to) = (first - chrono::Days::new(20), first - chrono::Days::new(10));
+        let out = env.run(&[
+            "sync",
+            "stocks_day",
+            "--from",
+            &from.to_string(),
+            "--to",
+            &to.to_string(),
+            "--dry-run",
+        ]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(err.contains("0 to fetch") && err.contains("skipped"), "{err}");
+    }
+}
+
+#[test]
+#[ignore = "end-to-end: real Massive data; run with --ignored"]
+fn prune_retention_and_drop() {
+    let env = Env::new();
+    env.sync("stocks_day", WEEK[0], WEEK[4]);
+    env.sync("indices_day", WEEK[3], WEEK[4]);
+    std::fs::create_dir_all(env.data.join("exports")).unwrap();
+    let export = env.data.join("exports/aapl.csv");
+    env.ok(&[
+        "query",
+        "-o",
+        export.to_str().unwrap(),
+        "SELECT * FROM stocks_day WHERE ticker = 'AAPL'",
+    ]);
+    assert!(export.exists());
+
+    // dry run deletes nothing
+    let out = env.ok(&["prune", "--before", WEEK[2], "--dry-run"]);
+    assert!(out.contains("days") && out.contains("total"), "{out}");
+    assert_eq!(env.int("SELECT count(DISTINCT date) FROM stocks_day"), 5);
+
+    // retention on one table only
+    let out = env.ok(&["prune", "--before", WEEK[2], "-t", "stocks_day", "-y"]);
+    assert!(out.contains("freed"), "{out}");
+    assert_eq!(env.scalar("SELECT min(date) FROM stocks_day"), WEEK[2]);
+    assert_eq!(env.int("SELECT count(DISTINCT date) FROM stocks_day"), 3);
+    assert!(!env.partition("stocks_day", WEEK[0]).exists());
+    assert!(env.ok(&["verify", "--deep"]).contains("no problems found"));
+    // backfill doesn't re-download what was pruned
+    let plan = env.run(&["backfill", "--to", WEEK[4], "--dry-run"]);
+    let text =
+        String::from_utf8_lossy(&plan.stdout).to_string() + &String::from_utf8_lossy(&plan.stderr);
+    assert!(!text.contains(WEEK[0]), "{text}");
+
+    // drop a table and the exports
+    env.ok(&["prune", "--drop", "indices_day", "--exports", "-y"]);
+    assert!(!env.data.join("lake/indices_day").exists());
+    assert!(!env.data.join("exports/aapl.csv").exists());
+    assert!(!env.ok(&["datasets"]).contains("indices_day"));
+    assert!(env.ok(&["prune"]).contains("nothing to prune"));
+    env.fails(&["prune", "--drop", "nope"]);
+}

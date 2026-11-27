@@ -81,6 +81,9 @@ pub async fn run(a: BackfillArgs, cfg: &Config) -> Result<()> {
         if extra > 0 {
             println!("    ... {extra} more range(s)");
         }
+        if let Some(note) = &plan.access_note {
+            println!("    note: {note}");
+        }
         total += plan.download_bytes;
         plans.push((ds, plan));
     }

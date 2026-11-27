@@ -44,7 +44,12 @@ pub fn confirm(bytes: u64) -> Result<bool> {
     if bytes <= CONFIRM_BYTES {
         return Ok(true);
     }
-    eprint!("Download {}? [y/N] ", human_bytes(bytes));
+    confirm_prompt(&format!("Download {}?", human_bytes(bytes)))
+}
+
+/// Ask a yes/no question on stderr; false unless the user answers yes.
+pub fn confirm_prompt(question: &str) -> Result<bool> {
+    eprint!("{question} [y/N] ");
     std::io::stderr().flush()?;
     let mut line = String::new();
     std::io::stdin().read_line(&mut line)?;
@@ -77,6 +82,9 @@ pub async fn run(a: SyncArgs, cfg: &Config) -> Result<()> {
     eprintln!("range:    {} .. {}", plan.from, plan.to);
     eprintln!("files:    {} to fetch, {} up to date", plan.files_to_fetch, plan.files_up_to_date);
     eprintln!("download: {}", human_bytes(plan.download_bytes));
+    if let Some(note) = &plan.access_note {
+        eprintln!("note:     {note}");
+    }
     if a.dry_run || plan.files_to_fetch == 0 {
         return Ok(());
     }
