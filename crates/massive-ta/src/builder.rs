@@ -223,6 +223,27 @@ pub fn is_safe_expr(s: &str) -> bool {
     depth == 0 && any_operand
 }
 
+/// Whether a parameter is a window length (must be a whole number >= 1).
+pub fn is_period_param(name: &str) -> bool {
+    name.contains("period") || matches!(name, "window" | "length" | "lookback")
+}
+
+/// Validate a parameter value: finite, within ±MAX_PERIOD, and a whole
+/// number >= 1 for window lengths (`rsi(close, 0)` or `1.5` would otherwise
+/// silently run with a clamped/truncated window).
+pub fn check_param(name: &str, value: f64) -> Result<(), Error> {
+    let max = crate::core::MAX_PERIOD as f64;
+    if !value.is_finite() || value.abs() > max {
+        return err(format!("parameter `{name}` must be a finite number within ±{max}"));
+    }
+    if is_period_param(name) && (value < 1.0 || value.fract() != 0.0) {
+        return err(format!(
+            "parameter `{name}` is a window length: use a whole number >= 1, got {value}"
+        ));
+    }
+    Ok(())
+}
+
 fn default_input(name: &str) -> Option<&'static str> {
     match name {
         "open" => Some("open"),
@@ -290,10 +311,7 @@ impl Call {
                 if names.is_empty() { "(none)".into() } else { names.join(", ") }
             ));
         };
-        let max = crate::core::MAX_PERIOD as f64;
-        if !value.is_finite() || value.abs() > max {
-            return err(format!("parameter `{name}` must be a finite number within ±{max}"));
-        }
+        check_param(name, value)?;
         self.params[k] = Some(value);
         Ok(self)
     }
@@ -499,6 +517,9 @@ mod tests {
         }
         assert!(Call::new("rsi").unwrap().alias("a b").is_err());
         assert!(Window::new(&["ticker); drop"], "ts").is_err());
+        assert!(Call::new("sma").unwrap().param("period", 0.0).is_err());
+        assert!(Call::new("sma").unwrap().param("period", 1.5).is_err());
+        assert!(Call::new("bbands").unwrap().param("nbdevup", 1.5).is_ok());
     }
 
     #[test]
@@ -507,8 +528,9 @@ mod tests {
         let b =
             Call::new("bbands").unwrap().param("nbdevup", 2.0).unwrap().output("upper").unwrap();
         assert_ne!(a.column_name(), b.column_name());
-        let c = Call::new("bbands").unwrap().param("period", 1.5).unwrap().output("upper").unwrap();
-        assert_eq!(c.column_name(), "bbands_upper_1p5");
+        let c =
+            Call::new("bbands").unwrap().param("nbdevup", 1.5).unwrap().output("upper").unwrap();
+        assert_eq!(c.column_name(), "bbands_upper_5_1p5");
         let d = Call::new("rsi").unwrap().input("values", "open").unwrap();
         assert_eq!(d.column_name(), "rsi_open");
         assert_eq!(

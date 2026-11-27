@@ -6,6 +6,8 @@ use massive_core::QueryResult;
 use massive_ta::builder::Call;
 use rmcp::schemars::{self, JsonSchema};
 use serde::{Deserialize, Serialize};
+#[cfg(test)]
+use serde_json::json;
 
 /// A column of a result set or table.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
@@ -30,37 +32,49 @@ impl Table {
     pub fn from_result(r: &QueryResult) -> anyhow::Result<Self> {
         use datafusion_json::*;
         use massive_core::datafusion::arrow::array::RecordBatch;
+        use massive_core::datafusion::arrow::compute::cast;
+        use massive_core::datafusion::arrow::datatypes::DataType;
         use massive_core::datafusion::arrow::datatypes::{Field, Schema};
         // Rows are JSON objects keyed by column name, so duplicate names (e.g.
         // `a.close, b.close` in a self-join) would silently overwrite each
-        // other. Make names unique: close, close_2, close_3, ...
-        let mut seen = std::collections::HashMap::<String, usize>::new();
-        let names: Vec<String> = r
-            .schema
-            .fields()
-            .iter()
-            .map(|f| {
-                let n = seen.entry(f.name().clone()).or_insert(0);
-                *n += 1;
-                if *n == 1 {
-                    f.name().clone()
-                } else {
-                    format!("{}_{}", f.name(), n)
-                }
-            })
-            .collect();
+        // other: make them unique (close, close_2, ... never colliding).
+        let names = massive_core::analytics::unique_names(
+            &r.schema.fields().iter().map(|f| f.name().clone()).collect::<Vec<_>>(),
+        );
+        // Decimals would become lossy JSON floats: send them as exact strings.
+        let json_type = |t: &DataType| match t {
+            DataType::Decimal32(..)
+            | DataType::Decimal64(..)
+            | DataType::Decimal128(..)
+            | DataType::Decimal256(..) => DataType::Utf8,
+            other => other.clone(),
+        };
         let schema = std::sync::Arc::new(Schema::new(
             r.schema
                 .fields()
                 .iter()
                 .zip(&names)
-                .map(|(f, n)| Field::new(n, f.data_type().clone(), true))
+                .map(|(f, n)| Field::new(n, json_type(f.data_type()), true))
                 .collect::<Vec<_>>(),
         ));
         let batches: Vec<RecordBatch> = r
             .batches
             .iter()
-            .map(|b| RecordBatch::try_new(schema.clone(), b.columns().to_vec()))
+            .map(|b| {
+                let cols = b
+                    .columns()
+                    .iter()
+                    .zip(schema.fields())
+                    .map(|(c, f)| {
+                        if c.data_type() == f.data_type() {
+                            Ok(c.clone())
+                        } else {
+                            cast(c, f.data_type())
+                        }
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, anyhow::Error>(RecordBatch::try_new(schema.clone(), cols)?)
+            })
             .collect::<Result<_, _>>()?;
         let columns = schema
             .fields()
@@ -77,7 +91,9 @@ impl Table {
     pub fn to_csv(&self) -> String {
         fn cell(v: &serde_json::Value) -> String {
             let s = match v {
+                // NULL is an empty field; an empty string is `""`.
                 serde_json::Value::Null => return String::new(),
+                serde_json::Value::String(s) if s.is_empty() => return "\"\"".into(),
                 serde_json::Value::String(s) => s.clone(),
                 other => other.to_string(),
             };
@@ -201,4 +217,29 @@ pub fn specs_to_calls(specs: &[IndicatorSpec]) -> Result<Vec<Call>, String> {
         out.extend(s.to_calls().map_err(|e| format!("indicator `{}`: {e}", s.name))?);
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn csv_distinguishes_null_empty_and_quotes() {
+        let row = |a: serde_json::Value, b: serde_json::Value| {
+            let mut m = serde_json::Map::new();
+            m.insert("a".into(), a);
+            m.insert("b".into(), b);
+            m
+        };
+        let t = Table {
+            columns: vec![
+                Column { name: "a".into(), data_type: "Utf8".into() },
+                Column { name: "b".into(), data_type: "Utf8".into() },
+            ],
+            rows: vec![row(json!(null), json!("")), row(json!("x,y"), json!("say \"hi\""))],
+            row_count: 2,
+            truncated: false,
+        };
+        assert_eq!(t.to_csv(), "a,b\n,\"\"\n\"x,y\",\"say \"\"hi\"\"\"\n");
+    }
 }

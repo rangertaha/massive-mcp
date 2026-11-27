@@ -9,7 +9,7 @@ configuration (secrets masked) and the files it came from.
 | `api_key` | — | Massive REST API key (`MASSIVE_API_KEY`) |
 | `s3_access_key` | — | Flat Files Access Key ID (`MASSIVE_S3_ACCESS_KEY`) |
 | `s3_secret_key` | — | Flat Files Secret Access Key (`MASSIVE_S3_SECRET_KEY`) |
-| `s3_endpoint` | `https://files.massive.com` | Flat Files endpoint |
+| `s3_endpoint` | `https://files.massive.com` | Flat Files endpoint, or `file:///path/to/mirror` to read the same `<prefix>/YYYY/MM/YYYY-MM-DD.csv.gz` layout from a local directory (no keys needed) |
 | `s3_bucket` | `flatfiles` | Flat Files bucket |
 | `rest_base_url` | `https://api.massive.com` | REST API base URL |
 | `data_dir` | platform data dir | Lake location (`MASSIVE_DATA_DIR`); must exist if set |

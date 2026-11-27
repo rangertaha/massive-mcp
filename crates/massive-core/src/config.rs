@@ -32,6 +32,7 @@ pub struct Config {
     pub api_key: Option<String>,
     pub s3_access_key: Option<String>,
     pub s3_secret_key: Option<String>,
+    /// `https://...` (S3-compatible) or `file:///dir` (a local mirror of the bucket).
     pub s3_endpoint: String,
     pub s3_bucket: String,
     pub rest_base_url: String,
@@ -181,7 +182,9 @@ impl Config {
             absolutize_data_dir(&mut table, path);
             deep_merge(&mut merged, table);
         }
-        toml::Value::Table(merged).try_into().context("invalid configuration")
+        let cfg: Config = toml::Value::Table(merged).try_into().context("invalid configuration")?;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Create `path` with a commented template if it does not exist. Returns true if created.
@@ -280,11 +283,15 @@ impl Config {
         let text = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
         let mut doc: toml_edit::DocumentMut =
             text.parse().with_context(|| format!("parsing {}", path.display()))?;
-        let mut table = doc.as_table_mut();
+        // Works with `[section]` tables and inline `section = { ... }` tables.
+        let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
         for p in &parts[..parts.len() - 1] {
-            let entry = table.entry(p).or_insert(toml_edit::table());
-            table = entry
-                .as_table_mut()
+            if table.get(p).is_none() {
+                table.insert(p, toml_edit::table());
+            }
+            table = table
+                .get_mut(p)
+                .and_then(|i| i.as_table_like_mut())
                 .with_context(|| format!("`{p}` is not a table in {}", path.display()))?;
         }
         table.insert(parts[parts.len() - 1], toml_edit::value(new_value));
@@ -301,9 +308,9 @@ impl Config {
             .parse()
             .with_context(|| format!("parsing {}", path.display()))?;
         let parts: Vec<&str> = key.split('.').collect();
-        let mut table = doc.as_table_mut();
+        let mut table: &mut dyn toml_edit::TableLike = doc.as_table_mut();
         for p in &parts[..parts.len() - 1] {
-            match table.get_mut(p).and_then(|t| t.as_table_mut()) {
+            match table.get_mut(p).and_then(|t| t.as_table_like_mut()) {
                 Some(t) => table = t,
                 None => return Ok(()),
             }
@@ -319,7 +326,8 @@ impl Config {
         let mut merged = toml::Table::try_from(Config::default())?;
         let table: toml::Table = text.parse()?;
         deep_merge(&mut merged, table);
-        let _: Config = toml::Value::Table(merged).try_into()?;
+        let cfg: Config = toml::Value::Table(merged).try_into()?;
+        cfg.validate()?;
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -340,6 +348,31 @@ impl Config {
         if let Some(v) = env(ENV_DATA_DIR) {
             self.data_dir = Some(PathBuf::from(v));
         }
+    }
+
+    /// Semantic checks beyond what the types enforce. Run on every load and
+    /// before `config set` writes, so no value can break later commands.
+    pub fn validate(&self) -> Result<()> {
+        let m = &self.mcp;
+        anyhow::ensure!(
+            m.max_sync_gb.is_finite() && m.max_sync_gb >= 0.0,
+            "mcp.max_sync_gb must be a number >= 0 (got {})",
+            m.max_sync_gb
+        );
+        anyhow::ensure!(
+            self.download.rest_rps.is_finite() && self.download.rest_rps > 0.0,
+            "download.rest_rps must be a number > 0 (got {})",
+            self.download.rest_rps
+        );
+        anyhow::ensure!(
+            self.query.memory_limit_mb <= 16 * 1024 * 1024,
+            "query.memory_limit_mb must be at most 16777216 (16 TiB); use 0 for unlimited"
+        );
+        anyhow::ensure!(
+            self.query.timeout_secs <= 7 * 24 * 3600,
+            "query.timeout_secs must be at most 604800 (a week)"
+        );
+        Ok(())
     }
 
     pub fn data_dir(&self) -> PathBuf {
@@ -547,5 +580,34 @@ mod tests {
         assert_eq!(c.redacted().api_key.as_deref(), Some("****123x"));
         let c = Config { api_key: Some("é".into()), ..Default::default() };
         assert_eq!(c.redacted().api_key.as_deref(), Some("****"));
+    }
+
+    #[test]
+    fn rejects_values_that_would_break_later_commands() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        for (k, v) in [
+            ("mcp.max_sync_gb", "nan"),
+            ("mcp.max_sync_gb", "inf"),
+            ("mcp.max_sync_gb", "-1"),
+            ("download.rest_rps", "0"),
+            ("query.memory_limit_mb", "17592186044416"),
+        ] {
+            assert!(Config::set_in_file(&p, k, v).is_err(), "{k}={v} accepted");
+        }
+        assert!(Config::load_layers(std::slice::from_ref(&p)).is_ok());
+    }
+
+    #[test]
+    fn set_works_with_inline_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("c.toml");
+        std::fs::write(&p, "mcp = { allow_sync = false }\n").unwrap();
+        Config::set_in_file(&p, "mcp.max_sync_gb", "3").unwrap();
+        let c = Config::load_layers(std::slice::from_ref(&p)).unwrap();
+        assert!(!c.mcp.allow_sync);
+        assert_eq!(c.mcp.max_sync_gb, 3.0);
+        Config::unset_in_file(&p, "mcp.max_sync_gb").unwrap();
+        assert_eq!(Config::load_layers(&[p]).unwrap().mcp.max_sync_gb, 50.0);
     }
 }

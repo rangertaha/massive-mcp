@@ -23,8 +23,9 @@ pub struct MirrorArgs {
     /// Show what would be copied.
     #[arg(long)]
     dry_run: bool,
-    /// Allow --delete to remove more than half of the target's files.
-    #[arg(long, requires = "delete")]
+    /// backup: allow --delete to remove more than half of the target's files.
+    /// restore: allow restoring into a lake that already has data.
+    #[arg(long)]
     force: bool,
 }
 
@@ -93,13 +94,23 @@ pub fn restore(a: MirrorArgs, cfg: &Config) -> Result<()> {
         backup::MARKER
     );
     let dst = cfg.ensure_data_dir()?;
+    // Restoring over a lake that has data would replace its (newer) manifest
+    // with the backup's.
+    anyhow::ensure!(
+        a.force || !dst.join("state").join("manifest.json").exists(),
+        "{} already contains a lake; restore into an empty data dir, or pass --force \
+         to overwrite it with the backup's state",
+        dst.display()
+    );
     eprintln!("restore {}", a.dir.display());
     eprintln!("     -> {}", dst.display());
     run_mirror(&a.dir, &dst, &opts(&a))?;
     Ok(())
 }
 
-pub fn storage(cmd: StorageCmd, cfg: &Config) -> Result<()> {
+/// `data_dir_overridden`: the data dir came from `--data-dir` or
+/// `MASSIVE_DATA_DIR`, so changing the config file would have no effect.
+pub fn storage(cmd: StorageCmd, cfg: &Config, data_dir_overridden: bool) -> Result<()> {
     match cmd {
         StorageCmd::Show => {
             let dir = cfg.data_dir();
@@ -112,6 +123,12 @@ pub fn storage(cmd: StorageCmd, cfg: &Config) -> Result<()> {
             }
         }
         StorageCmd::Move(m) => {
+            anyhow::ensure!(
+                !data_dir_overridden,
+                "the data dir is set by --data-dir or MASSIVE_DATA_DIR, which override the \
+                 config file; move the data yourself (massive backup <dir>) and update that \
+                 setting instead"
+            );
             let src = cfg.data_dir();
             let o = MirrorOptions::default();
             eprintln!("move {}", src.display());

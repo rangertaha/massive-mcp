@@ -91,7 +91,10 @@ impl Engine {
         let mut rt = RuntimeEnvBuilder::new()
             .with_cache_manager(CacheManagerConfig::default().with_list_files_cache_limit(0));
         if memory_limit_mb > 0 {
-            rt = rt.with_memory_limit(memory_limit_mb * 1024 * 1024, 1.0);
+            let bytes = memory_limit_mb
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| anyhow!("query.memory_limit_mb {memory_limit_mb} is too large"))?;
+            rt = rt.with_memory_limit(bytes, 1.0);
         }
         let mut config = SessionConfig::new()
             .with_information_schema(true)
@@ -150,7 +153,7 @@ impl Engine {
             ]);
         // Files sorted by (ticker, ts) let window functions / ORDER BY skip re-sorting.
         if let Some(meta) = self.lake.load_table_meta(table) {
-            if !meta.sorted_by.is_empty() {
+            if meta.sort_known && !meta.sorted_by.is_empty() {
                 let order =
                     meta.sorted_by.iter().map(|c| col(c.as_str()).sort(true, false)).collect();
                 opts = opts.with_file_sort_order(vec![order]);
@@ -349,6 +352,7 @@ mod tests {
             prefix: ds.prefix.clone(),
             sorted_by: vec!["ticker".into(), "window_start".into()],
             columns: Default::default(),
+            sort_known: true,
         };
         lake.save_table_meta("stocks_day", &meta).unwrap();
         let engine = Engine::open(lake, 512, Duration::from_secs(30)).await.unwrap();
@@ -439,6 +443,27 @@ mod tests {
             crate::format::render(&r.batches, crate::format::TextFormat::Csv).unwrap()
         };
         assert_ne!(n(&before), n(&after), "new day not visible");
+    }
+
+    #[tokio::test]
+    async fn summary_handles_comments_self_joins_and_types() {
+        let (_d, e) = sample_engine().await;
+        for sql in [
+            "SELECT * FROM stocks_day -- trailing comment",
+            "SELECT a.close, b.close FROM stocks_day a JOIN stocks_day b ON a.ticker = b.ticker AND a.date = b.date;",
+            "SELECT ticker, close > 100 AS up, close FROM stocks_day",
+        ] {
+            let df = e.dataframe(sql.trim_end_matches(';')).await.unwrap();
+            let fields: Vec<_> = df
+                .schema()
+                .fields()
+                .iter()
+                .map(|f| (f.name().clone(), f.data_type().clone()))
+                .collect();
+            let summary = crate::analytics::summary_sql(sql, &fields, None, None);
+            let r = e.query(&summary, 10).await.unwrap_or_else(|err| panic!("{sql}: {err:#}"));
+            assert_eq!(r.rows, 1, "{sql}");
+        }
     }
 
     #[tokio::test]

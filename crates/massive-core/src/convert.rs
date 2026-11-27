@@ -26,6 +26,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::sync_channel;
 use std::sync::{Arc, Mutex};
 
@@ -50,7 +51,9 @@ use crate::catalog::Dataset;
 const BATCH_ROWS: usize = 64 * 1024;
 const ROW_GROUP_ROWS: usize = 256 * 1024;
 /// Lines / bytes buffered up front for schema inference and unit detection.
-const SAMPLE_LINES: usize = 20_000;
+/// (Large enough that a column empty for the first 20k rows usually still
+/// gets a real type instead of falling back to text.)
+const SAMPLE_LINES: usize = 200_000;
 const SAMPLE_BYTES: usize = 32 << 20;
 /// Raw CSV bytes per parse task.
 const CHUNK_BYTES: usize = 4 << 20;
@@ -92,13 +95,23 @@ impl EpochUnit {
 }
 
 /// Wrap a reader, transparently gunzipping if it starts with the gzip magic.
-pub fn maybe_gunzip<R: Read + Send + 'static>(r: R) -> Result<Box<dyn Read + Send>> {
-    let mut br = BufReader::with_capacity(1 << 20, r);
-    let head = br.fill_buf().context("reading input")?;
-    if head.len() >= 2 && head[0] == 0x1f && head[1] == 0x8b {
-        Ok(Box::new(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(br))))
+pub fn maybe_gunzip<R: Read + Send + 'static>(mut r: R) -> Result<Box<dyn Read + Send>> {
+    // Read the 2 magic bytes even if the source returns them one at a time.
+    let mut head = Vec::with_capacity(2);
+    while head.len() < 2 {
+        let mut b = [0u8; 2];
+        let n = r.read(&mut b[..2 - head.len()]).context("reading input")?;
+        if n == 0 {
+            break;
+        }
+        head.extend_from_slice(&b[..n]);
+    }
+    let gz = head == [0x1f, 0x8b];
+    let r = BufReader::with_capacity(1 << 20, Cursor::new(head).chain(r));
+    if gz {
+        Ok(Box::new(BufReader::with_capacity(1 << 20, MultiGzDecoder::new(r))))
     } else {
-        Ok(Box::new(br))
+        Ok(Box::new(r))
     }
 }
 
@@ -150,56 +163,60 @@ fn widen(t: &DataType) -> DataType {
     }
 }
 
-/// The CSV read schema, in header order. Type priority: catalog > stored >
-/// inferred from the sample (widened). Timestamp-like columns are read as
-/// Int64 (unit detected separately); identifier/list columns are Utf8.
-fn read_schema(
+/// Columns whose type is fixed regardless of data.
+fn forced_type(ds: &Dataset, name: &str) -> Option<DataType> {
+    if Dataset::is_ts_column(name) {
+        Some(DataType::Int64)
+    } else if matches!(name, "conditions" | "indicators" | "id" | "ticker") {
+        Some(DataType::Utf8)
+    } else {
+        ds.csv_schema
+            .as_ref()
+            .and_then(|s| s.field_with_name(name).ok().map(|f| f.data_type().clone()))
+    }
+}
+
+/// Types inferred from the sample for columns not fixed by the catalog,
+/// widened (numbers -> Float64). A column empty in the whole (large) sample
+/// becomes text: every file of a table must agree on each column's type, so
+/// the first file's decision is final even if a later file has numbers there.
+fn propose_types(
     ds: &Dataset,
     cols: &[String],
     header_line: &str,
     sample: &[u8],
     stored: &BTreeMap<String, String>,
-) -> Result<SchemaRef> {
-    let explicit = |name: &str| {
-        ds.csv_schema
-            .as_ref()
-            .and_then(|s| s.field_with_name(name).ok().map(|f| f.data_type().clone()))
-    };
-    let needs_inference = cols
+) -> Result<BTreeMap<String, String>> {
+    let needs = cols.iter().any(|c| forced_type(ds, c).is_none() && !stored.contains_key(c));
+    if !needs {
+        return Ok(BTreeMap::new());
+    }
+    let text = Cursor::new(header_line.as_bytes()).chain(Cursor::new(sample));
+    let (inferred, _) = Format::default()
+        .with_header(true)
+        .infer_schema(text, None)
+        .context("inferring CSV schema")?;
+    Ok(cols
         .iter()
-        .any(|c| !Dataset::is_ts_column(c) && explicit(c).is_none() && !stored.contains_key(c));
-    let inferred = if needs_inference {
-        let text = Cursor::new(header_line.as_bytes()).chain(Cursor::new(sample));
-        let (s, _) = Format::default()
-            .with_header(true)
-            .infer_schema(text, None)
-            .context("inferring CSV schema")?;
-        Some(s)
-    } else {
-        None
-    };
+        .zip(inferred.fields())
+        .filter(|(c, _)| forced_type(ds, c).is_none())
+        .map(|(c, f)| (c.clone(), type_tag(&widen(f.data_type())).to_string()))
+        .collect())
+}
+
+/// The CSV read schema, in header order: forced (catalog / timestamps / ids)
+/// > the table's stored types > text.
+fn build_schema(ds: &Dataset, cols: &[String], types: &BTreeMap<String, String>) -> SchemaRef {
     let fields: Vec<Field> = cols
         .iter()
-        .enumerate()
-        .map(|(i, name)| {
-            let t = if Dataset::is_ts_column(name) {
-                DataType::Int64
-            } else if matches!(name.as_str(), "conditions" | "indicators" | "id" | "ticker") {
-                DataType::Utf8
-            } else if let Some(t) = explicit(name) {
-                t
-            } else if let Some(tag) = stored.get(name) {
-                tag_type(tag)
-            } else {
-                inferred
-                    .as_ref()
-                    .and_then(|s| s.fields().get(i).map(|f| widen(f.data_type())))
-                    .unwrap_or(DataType::Utf8)
-            };
+        .map(|name| {
+            let t = forced_type(ds, name)
+                .or_else(|| types.get(name).map(|t| tag_type(t)))
+                .unwrap_or(DataType::Utf8);
             Field::new(name, t, true)
         })
         .collect();
-    Ok(Arc::new(Schema::new(fields)))
+    Arc::new(Schema::new(fields))
 }
 
 /// Column types (non-timestamp) of a read schema, for storing in `_table.json`.
@@ -454,6 +471,10 @@ impl PartWriter {
                 .close()?;
             self.files.push(path);
         }
+        // Durable before the staging dir is renamed into the lake.
+        for f in &self.files {
+            std::fs::OpenOptions::new().write(true).open(f)?.sync_all()?;
+        }
         Ok((self.rows, self.files))
     }
 }
@@ -485,14 +506,43 @@ impl Default for ConvertOptions {
 }
 
 /// Convert a CSV byte stream (already gunzipped, see [`maybe_gunzip`]) into
-/// part files in `out_dir` (created if missing). `stored` = the table's fixed
-/// column types.
+/// part files in `out_dir`, using `stored` as the table's fixed column types
+/// (new columns get inferred types).
 pub fn convert_reader(
     ds: &Dataset,
     input: impl Read + Send,
     out_dir: &Path,
     stored: &BTreeMap<String, String>,
     opts: ConvertOptions,
+) -> Result<ConvertStats> {
+    let mut resolve = |proposed: &BTreeMap<String, String>| {
+        let mut t = proposed.clone();
+        t.extend(stored.clone()); // stored types win
+        Ok(t)
+    };
+    convert_reader_with(ds, input, out_dir, stored, &mut resolve, opts, None)
+}
+
+/// Column name -> type tag (`int64`, `float64`, `utf8`, `bool`).
+pub type ColumnTypes = BTreeMap<String, String>;
+
+/// Settles a table's column types: gets this file's proposals, returns the
+/// final types (see [`convert_reader_with`]).
+pub type TypeResolver<'a> = dyn FnMut(&ColumnTypes) -> Result<ColumnTypes> + 'a;
+
+/// Like [`convert_reader`], but column types are settled by `resolve`: it
+/// receives the types inferred from this file's sample (for columns not yet
+/// stored) and returns the table's final types. Syncs run it under the lake
+/// lock so concurrently converted files of a new table agree on every type.
+/// `cancel` stops the conversion between chunks.
+pub fn convert_reader_with(
+    ds: &Dataset,
+    input: impl Read + Send,
+    out_dir: &Path,
+    stored: &BTreeMap<String, String>,
+    resolve: &mut TypeResolver<'_>,
+    opts: ConvertOptions,
+    cancel: Option<&AtomicBool>,
 ) -> Result<ConvertStats> {
     std::fs::create_dir_all(out_dir).with_context(|| format!("creating {}", out_dir.display()))?;
     let mut input = BufReader::with_capacity(1 << 20, input);
@@ -506,17 +556,21 @@ pub fn convert_reader(
             break;
         }
     }
-    let read = read_schema(ds, &cols, &header_line, &sample, stored)?;
+    let proposed = propose_types(ds, &cols, &header_line, &sample, stored)?;
+    let types = resolve(&proposed)?;
+    let read = build_schema(ds, &cols, &types);
     let norm = TsNormalizer::from_sample(&read, &sample)?;
     let out_schema = norm.out_schema.clone();
     let data = Cursor::new(sample).chain(input);
     let mut writer = PartWriter::new(out_dir, out_schema.clone(), opts.part_rows);
+    let cancelled = || cancel.is_some_and(|c| c.load(Ordering::Relaxed));
 
     let sorted_by = if ds.sort {
         // Aggregates: small; sort the whole day in memory, one part file.
         writer.part_rows = usize::MAX;
         let mut buffered = vec![];
         for batch in csv_reader(&read, data)? {
+            anyhow::ensure!(!cancelled(), "cancelled");
             buffered.push(norm.apply(batch?)?);
         }
         if !buffered.is_empty() {
@@ -533,13 +587,15 @@ pub fn convert_reader(
         }
         sort_columns(&out_schema)
     } else {
-        let sorted = parallel_convert(&read, &norm, data, &mut writer, opts.threads.max(1))?;
+        let sorted =
+            parallel_convert(&read, &norm, data, &mut writer, opts.threads.max(1), cancel)?;
         if sorted {
             sort_columns(&out_schema)
         } else {
             vec![]
         }
     };
+    anyhow::ensure!(!cancelled(), "cancelled");
 
     let (rows, files) = writer.finish()?;
     let mut parquet_bytes = 0;
@@ -557,6 +613,7 @@ fn parallel_convert(
     mut data: impl Read,
     writer: &mut PartWriter,
     threads: usize,
+    cancel: Option<&AtomicBool>,
 ) -> Result<bool> {
     let mut check = SortCheck::new(&norm.out_schema);
     let (work_tx, work_rx) = sync_channel::<(usize, Vec<u8>)>(threads * 2);
@@ -569,15 +626,23 @@ fn parallel_convert(
             s.spawn(move || loop {
                 let msg = work_rx.lock().unwrap().recv();
                 let Ok((seq, buf)) = msg else { break };
-                let parsed = csv_reader(read, Cursor::new(buf))
-                    .and_then(|r| r.map(|b| norm.apply(b?)).collect::<Result<Vec<_>>>())
-                    .with_context(|| format!("parsing CSV chunk {seq}"));
+                // A panic in the parser becomes an error for this chunk, so the
+                // writer reports it instead of waiting for a chunk that never comes.
+                let parsed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    csv_reader(read, Cursor::new(buf))
+                        .and_then(|r| r.map(|b| norm.apply(b?)).collect::<Result<Vec<_>>>())
+                }))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("CSV parser panicked")))
+                .with_context(|| format!("parsing CSV chunk {seq}"));
                 if res_tx.send((seq, parsed)).is_err() {
                     break;
                 }
             });
         }
         drop(res_tx);
+        // Only workers may hold the receiver: if they all stop (e.g. the writer
+        // failed), the chunker's next send fails instead of blocking forever.
+        drop(work_rx);
 
         let check = &mut check;
         let writer_thread = s.spawn(move || -> Result<()> {
@@ -602,6 +667,9 @@ fn parallel_convert(
         let mut carry: Vec<u8> = Vec::new();
         let read_result = (|| -> Result<()> {
             loop {
+                if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                    anyhow::bail!("cancelled");
+                }
                 let mut buf = std::mem::take(&mut carry);
                 let n = (&mut data).take(CHUNK_BYTES as u64).read_to_end(&mut buf)?;
                 if n == 0 {
@@ -951,5 +1019,75 @@ mod tests {
                 st.files.len()
             );
         }
+    }
+
+    #[test]
+    fn error_in_an_early_chunk_returns_instead_of_hanging() {
+        // Regression: if the writer stopped early, the chunker blocked forever
+        // on a full work channel. Bad row right after the sample -> chunk 0.
+        let mut body = String::from("ticker,price,size,sip_timestamp\n");
+        for i in 0..(SAMPLE_LINES + 10) {
+            body.push_str(&format!("A,1.5,1,{}\n", 1_735_828_800_000_000_000i64 + i as i64));
+        }
+        body.push_str("A,notanumber,1,1735828800000000000\n");
+        for i in 0..1_500_000 {
+            body.push_str(&format!("B,2.5,1,{}\n", 1_735_828_800_000_000_000i64 + i));
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("o");
+        std::thread::spawn(move || {
+            let ds = catalog::resolve("global_crypto/trades_v1").unwrap();
+            let opts = ConvertOptions { threads: 2, part_rows: usize::MAX };
+            let r = convert_reader(
+                &ds,
+                Cursor::new(body.into_bytes()),
+                &out,
+                &Default::default(),
+                opts,
+            );
+            let _ = tx.send(r.map(|_| ()).map_err(|e| format!("{e:#}")));
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(120)).expect("converter hung");
+        assert!(r.unwrap_err().contains("notanumber"));
+    }
+
+    #[test]
+    fn gzip_detected_even_with_one_byte_reads() {
+        struct OneByte(Vec<u8>, usize);
+        impl Read for OneByte {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.1 >= self.0.len() || buf.is_empty() {
+                    return Ok(0);
+                }
+                buf[0] = self.0[self.1];
+                self.1 += 1;
+                Ok(1)
+            }
+        }
+        let mut e = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        e.write_all(b"ticker,price\nA,1\n").unwrap();
+        let gz = e.finish().unwrap();
+        let mut text = String::new();
+        maybe_gunzip(OneByte(gz, 0)).unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "ticker,price\nA,1\n");
+    }
+
+    #[test]
+    fn cancel_flag_stops_conversion() {
+        let ds = catalog::resolve("global_crypto/trades_v1").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cancel = AtomicBool::new(true);
+        let mut resolve = |p: &BTreeMap<String, String>| Ok(p.clone());
+        let r = convert_reader_with(
+            &ds,
+            Cursor::new(trades_csv(1000, true).into_bytes()),
+            &dir.path().join("o"),
+            &Default::default(),
+            &mut resolve,
+            ConvertOptions { threads: 2, part_rows: usize::MAX },
+            Some(&cancel),
+        );
+        assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
     }
 }

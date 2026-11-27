@@ -30,7 +30,8 @@ create the directory first (`mkdir -p …`).
 ```sh
 massive backup  /media/backup/massive            # incremental mirror
 massive backup  /media/backup/massive --delete   # also remove files deleted locally
-massive restore /media/backup/massive
+massive restore /media/backup/massive            # into an empty data dir
+massive restore /media/backup/massive --force    # overwrite a lake that has data
 ```
 
 - Only changed files are copied (size + modification time), so repeated

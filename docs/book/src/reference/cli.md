@@ -1,6 +1,6 @@
 # CLI reference
 
-<!-- Captured from `massive --help` / `massive <command> --help`. -->
+<!-- Captured from `massive --help` / `massive <command> --help`. Regenerate with `make cli-docs`. -->
 
 ## massive
 
@@ -219,8 +219,9 @@ Options:
       --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
                              `massive_core=debug` [default: warn]
       --dry-run              Show what would be copied
-      --force                Allow --delete to remove more than half of the
-                             target's files
+      --force                backup: allow --delete to remove more than half of
+                             the target's files. restore: allow restoring into a
+                             lake that already has data
   -h, --help                 Print help
 ```
 
@@ -243,8 +244,9 @@ Options:
       --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
                              `massive_core=debug` [default: warn]
       --dry-run              Show what would be copied
-      --force                Allow --delete to remove more than half of the
-                             target's files
+      --force                backup: allow --delete to remove more than half of
+                             the target's files. restore: allow restoring into a
+                             lake that already has data
   -h, --help                 Print help
 ```
 
@@ -286,23 +288,41 @@ Options:
 ## massive config set
 
 ```text
-error: unrecognized subcommand 'config set'
+Set a key, e.g. `massive config set download.s3_jobs 16` ("" unsets)
 
-  tip: a similar subcommand exists: 'config'
+Usage: massive config set [OPTIONS] <KEY> <VALUE>
 
-Usage: massive [OPTIONS] <COMMAND>
+Arguments:
+  <KEY>    Dotted key, e.g. `s3_access_key` or `download.s3_jobs`
+  <VALUE>  
 
-For more information, try '--help'.
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --local                Write to ./massive.toml (default: local if it
+                             exists)
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+      --user                 Write to the user config
+  -h, --help                 Print help
 ```
 
 ## massive storage move
 
 ```text
-error: unrecognized subcommand 'storage move'
+Copy the lake to DIR, verify it, and make DIR the data dir
 
-  tip: a similar subcommand exists: 'storage'
+Usage: massive storage move [OPTIONS] <DIR>
 
-Usage: massive [OPTIONS] <COMMAND>
+Arguments:
+  <DIR>  New data dir, e.g. /mnt/external/massive
 
-For more information, try '--help'.
+Options:
+      --data-dir <DATA_DIR>  Override the lake directory (MASSIVE_DATA_DIR is
+                             read via the config)
+      --local                Write the new data_dir to ./massive.toml instead of
+                             the default
+      --log <LOG>            Log level filter (also RUST_LOG), e.g. `info`,
+                             `massive_core=debug` [default: warn]
+  -h, --help                 Print help
 ```

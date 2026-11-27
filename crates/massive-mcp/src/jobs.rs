@@ -56,6 +56,9 @@ pub struct Job {
     pub report: Mutex<Option<SyncReport>>,
     pub error: Mutex<Option<String>>,
     pub abort: Mutex<Option<AbortHandle>>,
+    /// Stops the syncer's in-flight conversions (aborting the task alone
+    /// wouldn't stop blocking work already running).
+    pub cancel_flag: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -139,6 +142,7 @@ impl JobManager {
             report: Mutex::new(None),
             error: Mutex::new(None),
             abort: Mutex::new(None),
+            cancel_flag: Mutex::new(None),
         });
         jobs.insert(job.id.clone(), job.clone());
         Ok(job)
@@ -172,6 +176,9 @@ impl JobManager {
         let job = self.get(id)?;
         let mut st = job.state.lock().unwrap();
         if *st == JobState::Running {
+            if let Some(f) = job.cancel_flag.lock().unwrap().as_ref() {
+                f.store(true, Ordering::SeqCst);
+            }
             if let Some(h) = job.abort.lock().unwrap().take() {
                 h.abort();
             }

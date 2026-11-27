@@ -17,7 +17,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       # rust-toolchain.toml pins the version; this installs it.
       - uses: dtolnay/rust-toolchain@1.95.0
         with:
@@ -25,7 +25,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Clippy
         run: cargo clippy --all-targets --locked -- -D warnings
-      - name: Test
+      # Unit tests only: end-to-end tests need real Massive data and
+      # credentials, are #[ignore]d, and run locally via scripts/e2e.sh.
+      - name: Unit tests
         run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked -p massive-cli

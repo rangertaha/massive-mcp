@@ -31,6 +31,15 @@ pub struct FlatFiles {
 
 impl FlatFiles {
     pub fn new(cfg: &Config) -> Result<Self> {
+        // `file:///path` (or a bare `file:` path) serves flat files from a local
+        // directory laid out like the bucket — for mirrors/archives and offline tests.
+        if let Some(path) = cfg.s3_endpoint.strip_prefix("file://") {
+            let dir = std::path::Path::new(path);
+            anyhow::ensure!(dir.is_dir(), "flat files directory {} does not exist", dir.display());
+            let store = object_store::local::LocalFileSystem::new_with_prefix(dir)
+                .with_context(|| format!("opening {}", dir.display()))?;
+            return Ok(Self { store: Arc::new(store) });
+        }
         let access = cfg.s3_access_key.clone().context(
             "Flat Files S3 access key missing: set MASSIVE_S3_ACCESS_KEY or `massive config set s3_access_key ...`",
         )?;
