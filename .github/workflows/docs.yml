@@ -6,7 +6,7 @@ name: Docs
 on:
   push:
     branches: [main]
-    paths: ["docs/**", ".github/workflows/docs.yml"]
+    paths: ["docs/**", "crates/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:
@@ -32,8 +32,18 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           curl -sSL "$url" | tar -xz -C "$HOME/.local/bin"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Build
+      - uses: dtolnay/rust-toolchain@1.95.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: docs
+      - name: Build book
         run: mdbook build docs/book
+      - name: Build API reference (rustdoc) into the book at /api
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --no-deps --locked -p massive-core -p massive-ta -p massive-mcp
+          cp -r target/doc docs/book/book/api
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

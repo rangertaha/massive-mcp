@@ -2,7 +2,7 @@
 //!
 //! Ported from the tamcp Go reference. Warm-up positions are `NaN` (the Go
 //! reference emits 0 there). Stateful indicators that are written as plain
-//! loops run through [`dense`], which skips bars with a missing input, so a
+//! loops run through `dense`, which skips bars with a missing input, so a
 //! `NaN` gap yields `NaN` on that bar instead of poisoning the rest of the series.
 
 #![allow(unused_imports)]

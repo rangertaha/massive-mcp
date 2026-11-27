@@ -10,12 +10,21 @@
 
 # User guide
 
+- [Using the CLI](guide/cli.md)
 - [Datasets](guide/datasets.md)
 - [Downloading and backfill](guide/sync.md)
 - [Querying with SQL](guide/querying.md)
 - [Technical indicators](guide/indicators.md)
 - [Storage and backups](guide/storage.md)
 - [Configuration reference](guide/configuration.md)
+
+# Rust library
+
+- [Overview and setup](library/overview.md)
+- [Computing indicators](library/indicators.md)
+- [Indicators in your DataFusion](library/datafusion.md)
+- [Querying the lake](library/lake.md)
+- [Downloading from Rust](library/sync.md)
 
 # MCP server (AI agents)
 
