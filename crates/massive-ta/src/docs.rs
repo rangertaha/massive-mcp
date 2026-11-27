@@ -100,7 +100,8 @@ mod tests {
             std::fs::write(&path, &want).unwrap();
             return;
         }
-        let have = std::fs::read_to_string(&path).unwrap_or_default();
+        // Normalize line endings: Git may check the page out with CRLF (Windows).
+        let have = std::fs::read_to_string(&path).unwrap_or_default().replace("\r\n", "\n");
         assert!(
             have == want,
             "{} is out of date; run `UPDATE_DOCS=1 cargo test -p massive-ta docs`",

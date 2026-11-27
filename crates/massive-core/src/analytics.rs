@@ -60,10 +60,17 @@ impl BarsQuery {
         if self.ohlcv {
             cols.extend(["open", "high", "low", "close", "volume"].map(String::from));
         }
-        let mut seen = std::collections::HashSet::new();
+        let mut seen: std::collections::HashSet<String> =
+            ["ticker", "window_start", "open", "high", "low", "close", "volume", "date"]
+                .map(String::from)
+                .into();
         for c in &self.indicators {
             if !seen.insert(c.column_name()) {
-                bail!("duplicate output column `{}`; set an alias", c.column_name());
+                bail!(
+                    "output column `{}` is already used (duplicate indicator or a base column); \
+                     set a different alias",
+                    c.column_name()
+                );
             }
             cols.push(c.try_select(&w)?);
         }
@@ -96,24 +103,60 @@ pub fn quote_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
+/// Make column names unique: duplicates (e.g. `a.close, b.close` from a
+/// self-join) become `close_2`, `close_3`, ... skipping any name that is
+/// already used anywhere in the input, so no two outputs ever collide.
+pub fn unique_names(names: &[String]) -> Vec<String> {
+    let all: std::collections::HashSet<&str> = names.iter().map(String::as_str).collect();
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    names
+        .iter()
+        .map(|n| {
+            if used.insert(n.clone()) {
+                return n.clone();
+            }
+            let mut k = 2;
+            loop {
+                let cand = format!("{n}_{k}");
+                if !all.contains(cand.as_str()) && used.insert(cand.clone()) {
+                    return cand;
+                }
+                k += 1;
+            }
+        })
+        .collect()
+}
+
 /// Wrap any read-only query in an aggregate summary — what an agent usually
 /// needs instead of hundreds of raw rows:
 /// `rows`, and per column `<c>_min`, `<c>_max` (+ `<c>_mean` for numbers,
 /// `<c>_last` when an ordering column is given), optionally per group.
+///
+/// The inner query is placed on its own lines (a trailing `-- comment` can't
+/// swallow the closing parenthesis) and its columns are renamed by position
+/// with unique names (`AS t(c1, c2, ...)`), so duplicate column names from
+/// joins work too.
 pub fn summary_sql(
     inner_sql: &str,
     fields: &[(String, datafusion::arrow::datatypes::DataType)],
     group_by: Option<&str>,
     order_by: Option<&str>,
 ) -> String {
-    let inner = inner_sql.trim().trim_end_matches(';');
+    use datafusion::arrow::datatypes::DataType;
+    let inner = inner_sql.trim().trim_end_matches(';').trim_end();
+    let names = unique_names(&fields.iter().map(|(n, _)| n.clone()).collect::<Vec<_>>());
+    // group/order refer to the first column with that name
+    let pick = |want: Option<&str>| {
+        want.and_then(|w| fields.iter().position(|(n, _)| n == w)).map(|i| names[i].clone())
+    };
+    let (group, order) = (pick(group_by), pick(order_by));
     let mut cols = vec![];
-    if let Some(g) = group_by {
+    if let Some(g) = &group {
         cols.push(quote_ident(g));
     }
     cols.push("count(*) AS \"rows\"".to_string());
-    for (name, t) in fields {
-        if Some(name.as_str()) == group_by {
+    for (name, (_, t)) in names.iter().zip(fields) {
+        if Some(name) == group.as_ref() {
             continue;
         }
         let q = quote_ident(name);
@@ -125,14 +168,13 @@ pub fn summary_sql(
             || t.is_temporal()
             || matches!(
                 t,
-                datafusion::arrow::datatypes::DataType::Utf8
-                    | datafusion::arrow::datatypes::DataType::Utf8View
+                DataType::Utf8 | DataType::Utf8View | DataType::LargeUtf8 | DataType::Boolean
             )
         {
             cols.push(format!("min({q}) AS {}", alias("min")));
             cols.push(format!("max({q}) AS {}", alias("max")));
         }
-        if let Some(o) = order_by {
+        if let Some(o) = &order {
             if o != name {
                 cols.push(format!(
                     "last_value({q} ORDER BY {}) AS {}",
@@ -142,8 +184,10 @@ pub fn summary_sql(
             }
         }
     }
-    let mut sql = format!("SELECT {} FROM ({inner}) AS t", cols.join(", "));
-    if let Some(g) = group_by {
+    let aliases: Vec<String> = names.iter().map(|n| quote_ident(n)).collect();
+    let mut sql =
+        format!("SELECT {} FROM (\n{inner}\n) AS t({})", cols.join(", "), aliases.join(", "));
+    if let Some(g) = &group {
         let g = quote_ident(g);
         sql.push_str(&format!(" GROUP BY {g} ORDER BY {g}"));
     }
@@ -186,5 +230,15 @@ mod tests {
             .unwrap();
         assert!(dup.to_sql().is_err());
         assert!(BarsQuery::new("t").with_compact(&["nope(close)".into()]).is_err());
+    }
+
+    #[test]
+    fn unique_names_never_collide() {
+        let n = |v: &[&str]| unique_names(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(n(&["close", "close", "close_2"]), ["close", "close_3", "close_2"]);
+        assert_eq!(n(&["a", "a", "a"]), ["a", "a_2", "a_3"]);
+        let out = n(&["x", "x_2", "x", "x"]);
+        let set: std::collections::HashSet<_> = out.iter().collect();
+        assert_eq!(set.len(), 4, "{out:?}");
     }
 }

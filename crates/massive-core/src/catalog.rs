@@ -119,8 +119,18 @@ pub fn resolve(name_or_prefix: &str) -> Result<Dataset> {
     }
     if s.contains('/') {
         let lower = s.to_ascii_lowercase();
+        let table = table_for_prefix(s);
+        // A raw prefix must not land in a built-in table holding other data
+        // (e.g. `stocks/day` -> `stocks_day`).
+        if let Some(k) = KNOWN.iter().find(|k| k.0 == table) {
+            bail!(
+                "prefix `{s}` would map to table `{table}`, which holds `{}`; use `{}` for that dataset",
+                k.1,
+                k.0
+            );
+        }
         return Ok(Dataset {
-            table: table_for_prefix(s),
+            table,
             prefix: s.into(),
             csv_schema: None,
             sort: lower.contains("aggs"),
@@ -144,5 +154,7 @@ mod tests {
         assert_eq!(d.table, "global_futures_cme_minute_aggs");
         assert!(d.sort);
         assert!(resolve("nope").is_err());
+        // a raw prefix can't be smuggled into a built-in table
+        assert!(resolve("stocks/day").is_err());
     }
 }

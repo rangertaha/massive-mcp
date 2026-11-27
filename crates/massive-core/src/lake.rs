@@ -64,9 +64,11 @@ impl Lake {
         })
     }
 
-    /// Atomically replace a day's partition directory with `staging` (a fully
-    /// written directory of part files on the same filesystem, normally under
-    /// `tmp/`). Readers see either the old or the new set of files, never a mix.
+    /// Replace a day's partition directory with `staging` (a fully written
+    /// directory of part files on the same filesystem, normally under `tmp/`)
+    /// using two renames: readers see the old set of files or the new one,
+    /// never a mix — though for an instant the day may be absent. On failure
+    /// the previous version is put back (or the error says where it is).
     pub fn install_partition(&self, staging: &Path, table: &str, date: NaiveDate) -> Result<()> {
         let dest = self.partition_dir(table, date);
         if let Some(parent) = dest.parent() {
@@ -83,7 +85,16 @@ impl Lake {
         };
         if let Err(e) = std::fs::rename(staging, &dest) {
             if let Some(old) = &old {
-                let _ = std::fs::rename(old, &dest); // put the previous version back
+                if let Err(back) = std::fs::rename(old, &dest) {
+                    return Err(e).with_context(|| {
+                        format!(
+                            "installing {}; restoring the previous version also failed ({back}); \
+                             it is at {}",
+                            dest.display(),
+                            old.display()
+                        )
+                    });
+                }
             }
             return Err(e).with_context(|| format!("installing {}", dest.display()));
         }
@@ -109,9 +120,23 @@ impl Lake {
         self.table_dir(table).join(TABLE_META)
     }
 
+    /// Table metadata; `None` if missing or unreadable (callers that only
+    /// optimise, like the engine, treat that as "no declared order").
     pub fn load_table_meta(&self, table: &str) -> Option<TableMeta> {
-        let s = std::fs::read_to_string(self.table_meta_path(table)).ok()?;
-        serde_json::from_str(&s).ok()
+        self.read_table_meta(table).ok().flatten()
+    }
+
+    /// Table metadata; `Ok(None)` if missing, an error if present but corrupt
+    /// (writers must not silently replace it with defaults).
+    pub fn read_table_meta(&self, table: &str) -> Result<Option<TableMeta>> {
+        let p = self.table_meta_path(table);
+        match std::fs::read_to_string(&p) {
+            Ok(s) => Ok(Some(
+                serde_json::from_str(&s).with_context(|| format!("parsing {}", p.display()))?,
+            )),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e).with_context(|| format!("reading {}", p.display())),
+        }
     }
 
     pub fn save_table_meta(&self, table: &str, meta: &TableMeta) -> Result<()> {
@@ -239,6 +264,14 @@ pub struct TableMeta {
     /// `int64`, `float64`, `utf8`, `bool`), so later days parse identically.
     #[serde(default)]
     pub columns: BTreeMap<String, String>,
+    /// False until the first file has been written, i.e. `sorted_by` is not
+    /// yet known (a new table must not inherit an empty or guessed order).
+    #[serde(default = "default_true")]
+    pub sort_known: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

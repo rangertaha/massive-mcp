@@ -8,6 +8,8 @@
 //! Progress is reported through the [`Progress`] trait so the CLI (progress bars)
 //! and the MCP server (job status) share the same engine.
 
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -82,6 +84,8 @@ pub struct Syncer {
     convert_jobs: usize,
     retries: u32,
     part_rows: usize,
+    /// Set to stop in-flight conversions (see [`Syncer::cancel_handle`]).
+    cancel: Arc<AtomicBool>,
 }
 
 impl Syncer {
@@ -105,11 +109,23 @@ impl Syncer {
         Self {
             ff,
             lake,
-            download_jobs,
-            convert_jobs,
+            download_jobs: download_jobs.max(1),
+            convert_jobs: convert_jobs.max(1),
             retries: 5,
             part_rows: convert::ConvertOptions::default().part_rows,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    /// Flag that stops this syncer's in-flight downloads/conversions when set
+    /// (used to cancel MCP jobs). Clones of the syncer share it.
+    pub fn cancel_handle(&self) -> Arc<AtomicBool> {
+        self.cancel.clone()
+    }
+
+    /// A copy with its own cancel flag (one per independently cancellable job).
+    pub fn independent(&self) -> Self {
+        Self { cancel: Arc::new(AtomicBool::new(false)), ..self.clone() }
     }
 
     pub fn flat_files(&self) -> &FlatFiles {
@@ -226,7 +242,7 @@ impl Syncer {
         progress: &dyn Progress,
     ) -> Result<ManifestEntry> {
         let slots = self.slots_for(file.size);
-        let _permits = cpu.acquire_many_owned(slots as u32).await?;
+        let permits = cpu.acquire_many_owned(slots as u32).await?;
 
         let (tx, rx) = tokio::sync::mpsc::channel::<u64>(1024);
         let stream = self.ff.stream(file, self.retries).map(move |chunk| {
@@ -237,16 +253,85 @@ impl Syncer {
         });
         let lake = self.lake.clone();
         let (ds, staging, file) = (ds.clone(), staging.to_path_buf(), file.clone());
-        let part_rows = self.part_rows;
+        let (part_rows, cancel) = (self.part_rows, self.cancel.clone());
         let task = tokio::task::spawn_blocking(move || -> Result<ManifestEntry> {
+            // CPU slots are held until the conversion really ends, even if the
+            // async side is aborted.
+            let _permits = permits;
+            let lock = || crate::lake::FileLock::acquire(&lake.manifest_lock_path());
+            let check_prefix = |meta: &Option<crate::lake::TableMeta>| -> Result<()> {
+                if let Some(m) = meta {
+                    anyhow::ensure!(
+                        m.prefix == ds.prefix,
+                        "table `{}` holds `{}`, not `{}`; refusing to mix datasets",
+                        ds.table,
+                        m.prefix,
+                        ds.prefix
+                    );
+                }
+                Ok(())
+            };
+            let stored = {
+                let meta = lake.read_table_meta(&ds.table)?;
+                check_prefix(&meta)?;
+                meta.map(|m| m.columns).unwrap_or_default()
+            };
+            // Settle column types under the lock: the first file of a new table
+            // fixes them; concurrent files adopt them instead of inferring their own.
+            let mut resolve = |proposed: &BTreeMap<String, String>| {
+                let _l = lock()?;
+                let existing = lake.read_table_meta(&ds.table)?;
+                check_prefix(&existing)?;
+                let mut meta = existing.unwrap_or(crate::lake::TableMeta {
+                    prefix: ds.prefix.clone(),
+                    sorted_by: vec![],
+                    columns: Default::default(),
+                    sort_known: false,
+                });
+                let before = meta.columns.clone();
+                for (k, v) in proposed {
+                    meta.columns.entry(k.clone()).or_insert_with(|| v.clone());
+                }
+                if meta.columns != before || !lake.table_meta_path(&ds.table).exists() {
+                    lake.save_table_meta(&ds.table, &meta)?;
+                }
+                Ok(meta.columns)
+            };
             let reader =
                 tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(stream));
             let input = convert::maybe_gunzip(reader)?;
-            let stored = lake.load_table_meta(&ds.table).map(|m| m.columns).unwrap_or_default();
             let opts = convert::ConvertOptions { threads: slots, part_rows };
-            let stats = convert::convert_reader(&ds, input, &staging, &stored, opts)
-                .with_context(|| format!("converting {}", file.key))?;
+            let stats = convert::convert_reader_with(
+                &ds,
+                input,
+                &staging,
+                &stored,
+                &mut resolve,
+                opts,
+                Some(&cancel),
+            )
+            .with_context(|| format!("converting {}", file.key))?;
+            anyhow::ensure!(!cancel.load(AtomicOrdering::Relaxed), "cancelled");
+
+            // Update the declared sort order BEFORE the day becomes visible:
+            // the engine must never trust an order this file doesn't have.
+            {
+                let _l = lock()?;
+                let mut meta = lake.read_table_meta(&ds.table)?.context("table meta vanished")?;
+                check_prefix(&Some(meta.clone()))?;
+                let before = meta.clone();
+                if !meta.sort_known {
+                    meta.sorted_by = stats.sorted_by.clone();
+                    meta.sort_known = true;
+                } else if meta.sorted_by != stats.sorted_by {
+                    meta.sorted_by.clear();
+                }
+                if meta != before {
+                    lake.save_table_meta(&ds.table, &meta)?;
+                }
+            }
             lake.install_partition(&staging, &ds.table, file.date)?;
+
             let entry = ManifestEntry {
                 key: file.key.clone(),
                 etag: file.etag.clone(),
@@ -255,26 +340,7 @@ impl Syncer {
                 parquet_bytes: stats.parquet_bytes,
                 converted_at: Utc::now(),
             };
-            // Table meta + manifest under one cross-process lock.
-            let _lock = crate::lake::FileLock::acquire(&lake.manifest_lock_path())?;
-            let mut meta = lake.load_table_meta(&ds.table).unwrap_or(crate::lake::TableMeta {
-                prefix: ds.prefix.clone(),
-                sorted_by: stats.sorted_by.clone(),
-                columns: Default::default(),
-            });
-            let before = meta.clone();
-            // First writer fixes the column types; later files only add new columns.
-            for (k, v) in &stats.columns {
-                meta.columns.entry(k.clone()).or_insert_with(|| v.clone());
-            }
-            // Declared sort order must hold for EVERY file: if this file was
-            // written differently, stop declaring any order.
-            if meta.sorted_by != stats.sorted_by {
-                meta.sorted_by.clear();
-            }
-            if meta != before {
-                lake.save_table_meta(&ds.table, &meta)?;
-            }
+            let _l = lock()?;
             let mut m = lake.load_manifest()?;
             m.insert(&ds.table, file.date, entry.clone());
             lake.save_manifest(&m)?;
@@ -490,5 +556,107 @@ mod tests {
             let left = std::fs::read_dir(Lake::new(dir.path()).tmp_dir().join(t)).unwrap().count();
             assert_eq!(left, 0);
         }
+    }
+
+    async fn put_day(mem: &InMemory, prefix: &str, d: NaiveDate, body: &str) {
+        let key = format!("{prefix}/{}/{d}.csv.gz", d.format("%Y/%m"));
+        mem.put(&ObjPath::from(key), PutPayload::from(gz(body))).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_first_sync_agrees_on_column_types() {
+        // Regression: each file of a new table inferred its own types
+        // (`exchange` numeric on odd days, empty on even days).
+        let mem = Arc::new(InMemory::new());
+        let prefix = "global_crypto/trades_v1";
+        let start = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        for d in 0..8u64 {
+            let ex = if d % 2 == 0 { "4" } else { "" };
+            let body = format!(
+                "ticker,exchange,price,participant_timestamp\nX:A,{ex},1.5,1735828800000000000\n"
+            );
+            put_day(&mem, prefix, start + chrono::Days::new(d), &body).await;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let syncer = Syncer::with_parts(FlatFiles::from_store(mem), Lake::new(dir.path()), 8, 8);
+        let req = SyncRequest {
+            dataset: catalog::resolve(prefix).unwrap(),
+            from: start,
+            to: start + chrono::Days::new(7),
+            force: false,
+        };
+        let plan = syncer.plan(&req).await.unwrap();
+        let rep = syncer.run(&req.dataset, &plan, Arc::new(NoProgress)).await.unwrap();
+        assert_eq!(rep.files_ok, 8, "{:?}", rep.errors);
+        // every Parquet file has the same type for `exchange`
+        let mut types = std::collections::BTreeSet::new();
+        for e in walkdir(dir.path().join("lake")) {
+            let f = std::fs::File::open(&e).unwrap();
+            let b =
+                datafusion::parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder::try_new(
+                    f,
+                )
+                .unwrap();
+            types.insert(b.schema().field_with_name("exchange").unwrap().data_type().to_string());
+        }
+        assert_eq!(types.len(), 1, "types differ across days: {types:?}");
+        let meta = Lake::new(dir.path()).read_table_meta("crypto_trades").unwrap().unwrap();
+        assert!(meta.sort_known);
+    }
+
+    fn walkdir(p: std::path::PathBuf) -> Vec<std::path::PathBuf> {
+        let mut out = vec![];
+        for e in std::fs::read_dir(p).unwrap().flatten() {
+            if e.path().is_dir() {
+                out.extend(walkdir(e.path()));
+            } else if e.path().extension().is_some_and(|x| x == "parquet") {
+                out.push(e.path());
+            }
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn cancelled_syncer_installs_nothing() {
+        let mem = Arc::new(InMemory::new());
+        let d = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        put_day(&mem, "us_stocks_sip/day_aggs_v1", d,
+            "ticker,volume,open,close,high,low,window_start,transactions\nAAPL,1,1,1,1,1,1735828800000000000,1\n").await;
+        let dir = tempfile::tempdir().unwrap();
+        let syncer = Syncer::with_parts(FlatFiles::from_store(mem), Lake::new(dir.path()), 2, 2);
+        let req = SyncRequest {
+            dataset: catalog::resolve("stocks_day").unwrap(),
+            from: d,
+            to: d,
+            force: false,
+        };
+        let plan = syncer.plan(&req).await.unwrap();
+        syncer.cancel_handle().store(true, AtomicOrdering::SeqCst);
+        let rep = syncer.run(&req.dataset, &plan, Arc::new(NoProgress)).await.unwrap();
+        assert_eq!(rep.files_ok, 0);
+        assert!(!Lake::new(dir.path()).has_partition("stocks_day", d));
+        // an independent copy is not cancelled
+        assert!(!syncer.independent().cancel_handle().load(AtomicOrdering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn refuses_to_mix_prefixes_in_one_table() {
+        let mem = Arc::new(InMemory::new());
+        let d = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        let body = "ticker,volume,open,close,high,low,window_start,transactions\nAAPL,1,1,1,1,1,1735828800000000000,1\n";
+        put_day(&mem, "us_stocks_sip/day_aggs_v1", d, body).await;
+        put_day(&mem, "other/day_aggs_v1", d, body).await;
+        let dir = tempfile::tempdir().unwrap();
+        let syncer = Syncer::with_parts(FlatFiles::from_store(mem), Lake::new(dir.path()), 2, 2);
+        let mut ds = catalog::resolve("stocks_day").unwrap();
+        let req = SyncRequest { dataset: ds.clone(), from: d, to: d, force: false };
+        let plan = syncer.plan(&req).await.unwrap();
+        assert_eq!(syncer.run(&ds, &plan, Arc::new(NoProgress)).await.unwrap().files_ok, 1);
+        ds.prefix = "other/day_aggs_v1".into();
+        let req = SyncRequest { dataset: ds.clone(), from: d, to: d, force: true };
+        let plan = syncer.plan(&req).await.unwrap();
+        let rep = syncer.run(&ds, &plan, Arc::new(NoProgress)).await.unwrap();
+        assert_eq!(rep.files_failed, 1);
+        assert!(rep.errors[0].contains("refusing to mix"), "{:?}", rep.errors);
     }
 }

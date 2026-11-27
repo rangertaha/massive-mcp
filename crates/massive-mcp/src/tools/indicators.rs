@@ -265,10 +265,11 @@ impl MassiveServer {
             });
         }
         let cols: Vec<String> = expressions.iter().map(|e| e.select.clone()).collect();
+        let mut lead: Vec<String> = w.partition_by.clone();
+        lead.push(w.order_by.clone());
         let example_sql = format!(
-            "SELECT {}, {}{}\nFROM {table}\nWHERE date >= DATE '2025-01-01'",
-            w.partition_by.join(", "),
-            w.order_by,
+            "SELECT {}{}\nFROM {table}\nWHERE date >= DATE '2025-01-01'",
+            lead.join(", "),
             cols.iter().map(|c| format!(",\n       {c}")).collect::<String>()
         );
         Ok(Json(BuildSqlOutput { expressions, window: w.spec(), example_sql }))
@@ -312,10 +313,7 @@ impl MassiveServer {
                 let names: Vec<&str> = d.params.iter().map(|(n, _)| *n).collect();
                 format!("{} has no parameter `{k}`; parameters: {}", d.name, names.join(", "))
             })?;
-            let max = massive_ta::core::MAX_PERIOD as f64;
-            if !v.is_finite() || v.abs() > max {
-                return Err(format!("parameter `{k}` must be a finite number within ±{max}"));
-            }
+            massive_ta::builder::check_param(k, *v).map_err(|e| e.to_string())?;
             params[i] = *v;
         }
         // CPU-bound: run off the async runtime, bounded by the query timeout.

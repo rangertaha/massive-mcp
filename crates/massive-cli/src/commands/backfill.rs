@@ -84,6 +84,10 @@ pub async fn run(a: BackfillArgs, cfg: &Config) -> Result<()> {
         total += plan.download_bytes;
         plans.push((ds, plan));
     }
+    anyhow::ensure!(
+        !plans.is_empty(),
+        "nothing to backfill: none of the tables has local data; pass --from"
+    );
     if a.dry_run || plans.iter().all(|(_, p)| p.files_to_fetch == 0) {
         return Ok(());
     }

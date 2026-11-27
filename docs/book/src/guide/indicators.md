@@ -32,6 +32,8 @@ WINDOW w AS (PARTITION BY ticker ORDER BY window_start)
 - **Candlestick patterns** (`cdl*`) return `100` (bullish), `-100` (bearish)
   or `0`.
 - Missing values and warm-up bars are `NULL`.
+- Window-length parameters (`period`, `fast_period`, `window`, …) must be
+  whole numbers ≥ 1 in `massive bars` and the MCP tools.
 
 ## Warm-up and date filters
 

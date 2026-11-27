@@ -211,6 +211,7 @@ impl MassiveServer {
             .jobs
             .create_if_idle(plan)
             .map_err(|j| format!("{}: job {} is already running", ds.table, j.id))?;
+        *job.cancel_flag.lock().unwrap() = Some(syncer.cancel_handle());
         let (job2, this) = (job.clone(), self.clone());
         let handle = tokio::spawn(async move {
             let progress: Arc<dyn Progress> = job2.counters.clone();
@@ -245,7 +246,9 @@ impl MassiveServer {
     fn start_plans(&self, syncer: &Syncer, plans: Vec<(Dataset, SyncPlan)>) -> StartOutput {
         let mut out = StartOutput { jobs: vec![], up_to_date: vec![], skipped: vec![] };
         // The cap is global: bytes still pending in running jobs count too.
-        let mut budget = self.cfg.mcp.max_sync_gb - gib(self.jobs.pending_bytes());
+        let cap = self.cfg.mcp.max_sync_gb;
+        let cap = if cap.is_finite() { cap.max(0.0) } else { 0.0 }; // defence in depth
+        let mut budget = cap - gib(self.jobs.pending_bytes());
         for (ds, plan) in plans {
             if plan.files_to_fetch == 0 {
                 out.up_to_date.push(ds.table);
@@ -264,7 +267,7 @@ impl MassiveServer {
                 ));
                 continue;
             }
-            match self.spawn_job(syncer.clone(), ds, plan) {
+            match self.spawn_job(syncer.independent(), ds, plan) {
                 Ok(status) => {
                     budget -= size;
                     out.jobs.push(status);

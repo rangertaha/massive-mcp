@@ -68,6 +68,8 @@ async fn main() -> Result<()> {
     init_logging(&cli.log);
 
     // A broken config must not lock the user out of fixing it with `config`.
+    let data_dir_overridden = cli.data_dir.is_some()
+        || std::env::var_os(massive_core::config::ENV_DATA_DIR).is_some_and(|v| !v.is_empty());
     let mut cfg = match Config::load() {
         Ok(c) => c,
         Err(e) if matches!(cli.command, Command::Config(_)) => {
@@ -90,7 +92,7 @@ async fn main() -> Result<()> {
         Command::Indicators(a) => commands::indicators::run(a),
         Command::Backup(a) => commands::storage::backup(a, &cfg),
         Command::Restore(a) => commands::storage::restore(a, &cfg),
-        Command::Storage(c) => commands::storage::storage(c, &cfg),
+        Command::Storage(c) => commands::storage::storage(c, &cfg, data_dir_overridden),
         Command::Mcp => massive_mcp::serve_stdio(cfg).await,
     }
 }
