@@ -25,3 +25,23 @@
   single rename.
 - The layout is standard Hive-style Parquet, readable by Polars, DuckDB,
   pandas/pyarrow and Spark.
+
+## In cloud storage
+
+With `storage.url` set, the same layout sits under the URL. The data dir
+keeps only `tmp/`, `exports/` and caches.
+
+```text
+gs://bucket/prefix/
+  lake/<table>/_table.json                          updated with conditional writes
+  lake/<table>/year=YYYY/month=MM/date=YYYY-MM-DD/
+    <run-id>-part-00000.parquet                     never overwritten
+  state/manifest.json                               the commit point (conditional writes)
+```
+
+- Each manifest entry lists its day's files (`files`). Only listed files are
+  part of the table. Other readers, such as DuckDB or Spark, should read the
+  file list from the manifest rather than list the directories, which can hold
+  uploads that were never committed or old versions waiting to be deleted.
+- `garbage` in the manifest lists replaced or pruned files with the time they
+  were removed. They are deleted after an hour.

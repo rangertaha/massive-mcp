@@ -4,6 +4,8 @@
 //!   table (`year`, `month`, `date` partition columns -> file pruning).
 //! - All `massive-ta` indicators are registered as window functions.
 //! - SQL is read-only (no DDL/DML/statements), time-limited and memory-bounded.
+//! - A remote lake (`storage.url`) is read through [`CommittedFiles`], so
+//!   queries see exactly the days the manifest has committed.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -26,6 +28,7 @@ use serde::Serialize;
 
 use crate::config::Config;
 use crate::lake::{Lake, TableCoverage};
+use crate::remote::CommittedFiles;
 
 /// Output formats for exports.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -77,28 +80,36 @@ pub struct Engine {
     broken: Vec<(String, String)>,
     /// What each registration was based on; a change re-registers the table.
     fingerprint: Fingerprint,
+    /// Remote lakes: the store queries read through (its visible file set
+    /// follows the manifest).
+    committed: Option<Arc<CommittedFiles>>,
 }
 
 /// Registration inputs that can change under a running server: the table
 /// set, each table's `_table.json` (sort order, columns), and — to retry
-/// broken tables after a repair or sync — the manifest's modification time.
+/// broken tables after a repair or sync, and (remote lakes) to see newly
+/// committed days — a stamp of the manifest.
 #[derive(Clone, Default, PartialEq, Debug)]
 struct Fingerprint {
     tables: std::collections::BTreeMap<String, Option<String>>,
-    manifest: Option<std::time::SystemTime>,
+    manifest: Option<String>,
 }
 
 impl Fingerprint {
     fn current(lake: &Lake) -> Self {
+        let manifest = lake.manifest_stamp();
         let tables = lake
             .tables()
             .into_iter()
             .map(|t| {
-                let meta = std::fs::read_to_string(lake.table_meta_path(&t)).ok();
+                let meta = if lake.is_remote() {
+                    lake.load_table_meta(&t).and_then(|m| serde_json::to_string(&m).ok())
+                } else {
+                    std::fs::read_to_string(lake.table_meta_path(&t)).ok()
+                };
                 (t, meta)
             })
             .collect();
-        let manifest = std::fs::metadata(lake.manifest_path()).and_then(|m| m.modified()).ok();
         Self { tables, manifest }
     }
 }
@@ -106,7 +117,7 @@ impl Fingerprint {
 impl Engine {
     pub async fn new(cfg: &Config) -> Result<Self> {
         Self::open(
-            Lake::new(cfg.ensure_data_dir()?),
+            Lake::for_config(cfg, cfg.ensure_data_dir()?)?,
             cfg.query.memory_limit_mb,
             Duration::from_secs(cfg.query.timeout_secs.max(1)),
         )
@@ -144,6 +155,14 @@ impl Engine {
             .build();
         let ctx = SessionContext::new_with_state(state);
         massive_ta::register_all(&ctx);
+        let committed = match lake.remote() {
+            Some(r) => {
+                let cf = Arc::new(CommittedFiles::new(r.fresh_store()?, r.path("lake")));
+                ctx.register_object_store(r.base_url(), cf.clone());
+                Some(cf)
+            }
+            None => None,
+        };
 
         let mut engine = Self {
             ctx,
@@ -152,6 +171,7 @@ impl Engine {
             tables: vec![],
             broken: vec![],
             fingerprint: Fingerprint::default(),
+            committed,
         };
         engine.refresh().await?;
         Ok(engine)
@@ -167,7 +187,6 @@ impl Engine {
     /// Build a table's provider (lists files, infers the schema) without
     /// touching the session, so the swap below is instant.
     async fn provider(&self, table: &str) -> Result<Arc<ListingTable>> {
-        let dir = self.lake.table_dir(table);
         let mut opts = ListingOptions::new(Arc::new(ParquetFormat::default()))
             .with_file_extension(".parquet")
             .with_table_partition_cols(vec![
@@ -183,7 +202,10 @@ impl Engine {
                 opts = opts.with_file_sort_order(vec![order]);
             }
         }
-        let url = ListingTableUrl::parse(dir_path(&dir)?)?;
+        let url = match self.lake.remote() {
+            Some(r) => ListingTableUrl::parse(format!("{}/lake/{table}/", r.url()))?,
+            None => ListingTableUrl::parse(dir_path(&self.lake.table_dir(table))?)?,
+        };
         let schema = opts.infer_schema(&self.ctx.state(), &url).await?;
         let config = ListingTableConfig::new(url).with_listing_options(opts).with_schema(schema);
         Ok(Arc::new(ListingTable::try_new(config)?))
@@ -191,6 +213,10 @@ impl Engine {
 
     /// Whether anything registration depends on changed on disk.
     pub fn needs_refresh(&self) -> bool {
+        if self.lake.is_remote() {
+            // one HEAD request; every remote change goes through the manifest
+            return self.lake.manifest_stamp() != self.fingerprint.manifest;
+        }
         Fingerprint::current(&self.lake) != self.fingerprint
     }
 
@@ -203,6 +229,22 @@ impl Engine {
         let now = Fingerprint::current(&self.lake);
         if now == self.fingerprint {
             return Ok(false);
+        }
+        if let Some(cf) = &self.committed {
+            let m = self.lake.load_manifest()?;
+            let remote = self.lake.remote().expect("committed files imply a remote lake");
+            cf.set_visible(
+                m.tables
+                    .iter()
+                    .flat_map(|(t, days)| {
+                        days.iter().flat_map(move |(d, e)| {
+                            let dir = Lake::partition_rel(t, *d);
+                            e.files.iter().map(move |f| format!("{dir}/{f}"))
+                        })
+                    })
+                    .map(|rel| remote.path(&rel))
+                    .collect(),
+            );
         }
         let old = std::mem::replace(&mut self.fingerprint, now.clone());
         let manifest_changed = old.manifest != now.manifest;

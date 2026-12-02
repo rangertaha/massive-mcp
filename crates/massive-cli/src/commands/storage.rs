@@ -31,10 +31,29 @@ pub struct MirrorArgs {
 
 #[derive(Subcommand)]
 pub enum StorageCmd {
-    /// Show the data dir, its size and whether it is available.
+    /// Show where the lake is, its size and whether it is available.
     Show,
     /// Copy the lake to DIR, verify it, and make DIR the data dir.
     Move(MoveArgs),
+    /// Copy the local lake into cloud storage and keep the lake there.
+    Push(PushArgs),
+}
+
+#[derive(Args)]
+pub struct PushArgs {
+    /// Bucket URL: s3://bucket/prefix, gs://bucket/prefix or az://container/prefix.
+    /// Options (region, endpoint, credentials) come from [storage.options] and
+    /// the AWS_* / GOOGLE_* / AZURE_* environment variables.
+    url: String,
+    /// Parallel uploads (days at a time).
+    #[arg(long, default_value_t = 8)]
+    jobs: usize,
+    /// Only copy; don't set storage.url in the config.
+    #[arg(long)]
+    no_switch: bool,
+    /// Write storage.url to ./massive.toml instead of the default.
+    #[arg(long)]
+    local: bool,
 }
 
 #[derive(Args)]
@@ -78,7 +97,21 @@ fn run_mirror(
     Ok(r)
 }
 
+/// Backup, restore and move copy directories; a bucket has its own tools
+/// (versioning, replication) for that.
+fn ensure_local_lake(cfg: &Config, what: &str) -> Result<()> {
+    if let Some(spec) = cfg.storage_spec() {
+        anyhow::bail!(
+            "the lake is in {} (storage.url); `{what}` works on a local lake. Use the \
+             provider's versioning or replication to back up a bucket",
+            spec.url
+        );
+    }
+    Ok(())
+}
+
 pub fn backup(a: MirrorArgs, cfg: &Config) -> Result<()> {
+    ensure_local_lake(cfg, "backup")?;
     let src = cfg.data_dir();
     eprintln!("backup {}", src.display());
     eprintln!("    -> {}", a.dir.display());
@@ -87,6 +120,7 @@ pub fn backup(a: MirrorArgs, cfg: &Config) -> Result<()> {
 }
 
 pub fn restore(a: MirrorArgs, cfg: &Config) -> Result<()> {
+    ensure_local_lake(cfg, "restore")?;
     anyhow::ensure!(
         a.dir.join(backup::MARKER).exists(),
         "{} is not a massive backup (no {})",
@@ -113,6 +147,23 @@ pub fn restore(a: MirrorArgs, cfg: &Config) -> Result<()> {
 pub fn storage(cmd: StorageCmd, cfg: &Config, data_dir_overridden: bool) -> Result<()> {
     match cmd {
         StorageCmd::Show => {
+            if let Some(spec) = cfg.storage_spec() {
+                let lake = massive_core::lake::Lake::for_config(cfg, cfg.data_dir())?;
+                let m = lake.load_manifest()?;
+                let (mut days, mut bytes) = (0, 0);
+                for t in m.tables.keys() {
+                    let c = m.coverage(t);
+                    days += c.files;
+                    bytes += c.parquet_bytes;
+                }
+                println!("storage:   {}", spec.url);
+                println!("tables:    {}", m.tables.len());
+                println!("days:      {days}");
+                println!("size:      {}", human_bytes(bytes));
+                println!("pending:   {} replaced file(s) awaiting deletion", m.garbage.len());
+                println!("work dir:  {} (staging, exports, caches)", cfg.data_dir().display());
+                return Ok(());
+            }
             let dir = cfg.data_dir();
             println!("data dir:  {}", dir.display());
             println!("available: {}", dir.is_dir());
@@ -122,7 +173,9 @@ pub fn storage(cmd: StorageCmd, cfg: &Config, data_dir_overridden: bool) -> Resu
                 println!("size:      {}", human_bytes(bytes));
             }
         }
+        StorageCmd::Push(p) => push(p, cfg)?,
         StorageCmd::Move(m) => {
+            ensure_local_lake(cfg, "storage move")?;
             anyhow::ensure!(
                 !data_dir_overridden,
                 "the data dir is set by --data-dir or MASSIVE_DATA_DIR, which override the \
@@ -151,5 +204,52 @@ pub fn storage(cmd: StorageCmd, cfg: &Config, data_dir_overridden: bool) -> Resu
             }
         }
     }
+    Ok(())
+}
+
+fn push(p: PushArgs, cfg: &Config) -> Result<()> {
+    use massive_core::lake::Lake;
+    use massive_core::remote::{self, Remote, StorageSpec};
+    anyhow::ensure!(
+        cfg.storage_spec().is_none_or(|s| s.url != p.url),
+        "the lake is already in {}",
+        p.url
+    );
+    let dir = cfg.data_dir();
+    let local = Lake::new(&dir);
+    let spec = StorageSpec { url: p.url.clone(), options: cfg.storage.options.clone() };
+    let dst = Lake::new(&dir).with_remote(Remote::open(&spec)?);
+    let total: u64 = {
+        let m = local.load_manifest()?;
+        m.tables.keys().map(|t| m.coverage(t).parquet_bytes).sum()
+    };
+    eprintln!("push {}", local.location());
+    eprintln!("  -> {}", dst.location());
+    let pb = ProgressBar::new(total);
+    pb.set_style(
+        ProgressStyle::with_template(
+            "upload {bar:24.cyan/blue} {bytes}/{total_bytes} {binary_bytes_per_sec}",
+        )
+        .unwrap()
+        .progress_chars("=> "),
+    );
+    let r = remote::push(&local, &dst, p.jobs, &|n| pb.inc(n));
+    pb.finish_and_clear();
+    let r = r?;
+    eprintln!("uploaded {} day(s), {}; {} already there", r.days, human_bytes(r.bytes), r.skipped);
+    if r.missing > 0 {
+        eprintln!(
+            "{} day(s) in the manifest have no files locally (run `massive verify`)",
+            r.missing
+        );
+    }
+    if p.no_switch {
+        return Ok(());
+    }
+    let path = if p.local { Config::local_path() } else { Config::default_write_target() };
+    Config::set_in_file(&path, "storage.url", &p.url)?;
+    eprintln!("storage.url = {}", p.url);
+    eprintln!("saved in      {}", path.display());
+    eprintln!("the local copy in {} is no longer used; remove it when ready", local.location());
     Ok(())
 }

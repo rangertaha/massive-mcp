@@ -35,3 +35,11 @@ CLAUDE.local.md
 
 # mdBook output
 /docs/book/book/
+
+# Plan files (never commit)
+plans/
+PLAN.md
+*.plan.md
+
+# Cloud storage credentials
+*-key.json

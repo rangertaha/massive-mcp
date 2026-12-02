@@ -37,7 +37,7 @@ pub async fn run(a: DatasetsArgs, cfg: &Config) -> Result<()> {
     let engine = Engine::new(cfg).await?;
     let tables = engine.tables().await?;
     if tables.is_empty() {
-        println!("no local data in {}", cfg.data_dir().display());
+        println!("no data in {}", engine.lake().location());
         println!("try: massive sync stocks_day --from 2025-01-01");
         return Ok(());
     }

@@ -10,6 +10,61 @@ Default: `~/.local/share/massive` (Linux), `~/Library/Application Support/massiv
 (macOS), `%LOCALAPPDATA%\massive` (Windows). Override with `data_dir` in the
 config, `MASSIVE_DATA_DIR`, or `--data-dir`.
 
+## Cloud storage (GCS, S3, Azure)
+
+The lake can live in a bucket instead of on a local disk. The tables, table
+metadata and the sync manifest are then in the bucket, and any number of
+machines can sync into it and query it at the same time.
+
+```toml
+[storage]
+url = "gs://my-bucket/massive"        # or s3://bucket/prefix, az://container/prefix
+# options.google_service_account = "/path/key.json"
+```
+
+`MASSIVE_STORAGE_URL` overrides `storage.url`. `storage.options` takes any
+[object_store](https://docs.rs/object_store) option, for example `aws_region`,
+`aws_endpoint` (for S3-compatible services such as R2 or MinIO), or
+`google_service_account`. Credentials are also read from the usual environment
+variables (`GOOGLE_*`, `AWS_*`, `AZURE_*`). Google application-default
+credentials and VM service accounts work without any options.
+
+**Google Cloud Storage:** the account needs object create, get, list and
+delete rights on the bucket (`roles/storage.objectAdmin` granted on the
+bucket is enough). Put the bucket in the region where you run queries:
+queries read Parquet directly from the bucket.
+
+```sh
+massive storage push gs://my-bucket/massive   # copy the local lake up and switch to it
+massive storage show                          # tables, days, size in the bucket
+massive doctor                                # checks reads, writes and conditional updates
+```
+
+`push` can be resumed: days already in the bucket are skipped. With
+`--no-switch` it only copies.
+
+The local data dir is still used for download staging, exports and caches,
+so it needs free space for the largest day you sync.
+
+### How it stays consistent
+
+Object stores can't rename directories or hold locks, so a cloud lake commits
+changes through the manifest:
+
+- A sync uploads a day's Parquet files under names no other writer uses, then
+  adds them to `state/manifest.json` with a conditional write (generation
+  match on GCS, ETag on S3 and Azure). If another machine committed first,
+  the sync re-reads the manifest and retries.
+- Queries only see files the manifest lists, so half-uploaded days and
+  uploads from crashed runs are invisible.
+- A re-downloaded or pruned day's old files are not deleted right away,
+  because a running query may still be reading them. They are deleted an hour
+  later by the next sync or prune. Uploads that were never committed are
+  deleted after a day.
+
+`backup`, `restore` and `storage move` work on local lakes only. To back up a
+bucket, use your provider's object versioning or replication.
+
 ## Moving the lake (e.g. to an external drive)
 
 ```sh

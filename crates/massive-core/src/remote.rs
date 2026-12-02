@@ -1,0 +1,727 @@
+//! Cloud object storage (S3 and S3-compatible, GCS, Azure) as the lake's home.
+//!
+//! When `storage.url` is set, the Parquet files, table metadata and the sync
+//! manifest live in a bucket; the local data dir only keeps staging (`tmp/`),
+//! exports and caches. Object stores have no directory rename and no locks,
+//! so a remote lake uses a different commit protocol than a local one:
+//!
+//! ```text
+//! <url>/lake/<table>/_table.json                                   compare-and-swap
+//! <url>/lake/<table>/year=YYYY/month=MM/date=D/<run>-part-NNNNN.parquet  immutable
+//! <url>/state/manifest.json                                        compare-and-swap
+//! ```
+//!
+//! - **Write**: a sync uploads a day's part files under names no other writer
+//!   uses (`<run>` is unique per conversion), then commits them by adding the
+//!   file names to the manifest with a conditional PUT (`If-Match` on the
+//!   ETag). A lost race re-reads and retries, so any number of machines can
+//!   sync into the same bucket.
+//! - **Read**: the query engine only sees files the manifest lists
+//!   ([`CommittedFiles`]), so half-uploaded days and replaced versions are
+//!   invisible.
+//! - **Delete**: replaced or pruned files are not deleted at once (a running
+//!   query may still read them) but moved to the manifest's `garbage` list and
+//!   removed once older than [`GC_GRACE`]. Uploads of crashed runs (never
+//!   committed) are removed after [`ORPHAN_AGE`].
+//!
+//! The rest of the crate is synchronous around the lake, so this module runs
+//! its async object-store calls on a small dedicated runtime and blocks on
+//! them ([`Remote::block`]), which works from any thread, inside or outside a
+//! Tokio runtime.
+
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
+use std::future::Future;
+use std::ops::Range;
+use std::path::Path;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use bytes::Bytes;
+use chrono::{DateTime, Utc};
+use futures::stream::BoxStream;
+use futures::{StreamExt, TryStreamExt};
+use object_store::path::Path as ObjPath;
+use object_store::{
+    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
+    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
+};
+use serde::de::DeserializeOwned;
+use serde::Serialize;
+use url::Url;
+
+/// Replaced files stay readable this long (queries planned before the
+/// replacement may still read them).
+pub const GC_GRACE: Duration = Duration::from_secs(3600);
+/// Uncommitted uploads older than this belong to crashed runs.
+pub const ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);
+/// Conditional-update attempts before giving up (each conflict means another
+/// writer committed; contention is per commit, not per day).
+const CAS_ATTEMPTS: u32 = 200;
+
+/// Settings for a remote lake (`[storage]` in the config).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct StorageSpec {
+    /// `s3://bucket/prefix`, `gs://bucket/prefix`, `az://container/prefix`, ...
+    pub url: String,
+    /// Extra object_store options (`aws_region`, `aws_endpoint`,
+    /// `google_service_account`, `azure_storage_account_name`, ...).
+    /// Credentials are also read from the usual environment variables.
+    pub options: BTreeMap<String, String>,
+}
+
+/// A lake root in an object store.
+#[derive(Clone)]
+pub struct Remote {
+    store: Arc<dyn ObjectStore>,
+    /// `scheme://bucket` — what DataFusion registers the store under.
+    base: Url,
+    /// Path of the lake root inside the bucket (may be empty).
+    root: ObjPath,
+    spec: Option<StorageSpec>,
+}
+
+impl fmt::Debug for Remote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "Remote({})", self.url())
+    }
+}
+
+fn runtime() -> &'static tokio::runtime::Runtime {
+    static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .thread_name("massive-remote")
+            .enable_all()
+            .build()
+            .expect("starting the object-store runtime")
+    })
+}
+
+/// Parse `url` into (`scheme://bucket`, path inside the bucket).
+fn split_url(url: &str) -> Result<(Url, ObjPath)> {
+    let u = Url::parse(url.trim_end_matches('/'))
+        .with_context(|| format!("storage.url `{url}` is not a URL (e.g. s3://bucket/massive)"))?;
+    let (scheme, path) = object_store::ObjectStoreScheme::parse(&u)
+        .map_err(|e| anyhow!("storage.url `{url}`: {e}"))?;
+    use object_store::ObjectStoreScheme as S;
+    match scheme {
+        S::AmazonS3 | S::GoogleCloudStorage | S::MicrosoftAzure => {}
+        S::Local => bail!(
+            "storage.url `{url}`: for a local directory set data_dir instead \
+             (local disks don't support the conditional writes a shared lake needs)"
+        ),
+        other => {
+            bail!("storage.url `{url}`: unsupported storage {other:?} (use s3://, gs:// or az://)")
+        }
+    }
+    let base = Url::parse(&u[..url::Position::BeforePath])?;
+    Ok((base, ObjPath::parse(path)?))
+}
+
+impl Remote {
+    /// Connect to the bucket described by `spec`. Credentials come from
+    /// `spec.options` and the environment (`AWS_*`, `GOOGLE_*`, `AZURE_*`).
+    pub fn open(spec: &StorageSpec) -> Result<Self> {
+        let (base, root) = split_url(&spec.url)?;
+        let store = build_store(spec)?;
+        Ok(Self { store, base, root, spec: Some(spec.clone()) })
+    }
+
+    /// A lake in an existing store (tests: `InMemory`). `url` names it, e.g.
+    /// `memory://test/lake-root` is not parsed by object_store, so pass the
+    /// base and root explicitly.
+    pub fn from_store(store: Arc<dyn ObjectStore>, base: &str, root: &str) -> Result<Self> {
+        Ok(Self { store, base: Url::parse(base)?, root: ObjPath::parse(root)?, spec: None })
+    }
+
+    /// `scheme://bucket/root`, for messages.
+    pub fn url(&self) -> String {
+        let base = self.base.as_str().trim_end_matches('/');
+        if self.root.as_ref().is_empty() {
+            base.to_string()
+        } else {
+            format!("{base}/{}", self.root)
+        }
+    }
+
+    pub fn base_url(&self) -> &Url {
+        &self.base
+    }
+
+    /// A new client for the same bucket (the query engine uses its own, so
+    /// its connections live on its runtime).
+    pub fn fresh_store(&self) -> Result<Arc<dyn ObjectStore>> {
+        match &self.spec {
+            Some(spec) => build_store(spec),
+            None => Ok(self.store.clone()),
+        }
+    }
+
+    /// Object path for `rel` (`/`-separated, relative to the lake root).
+    pub fn path(&self, rel: &str) -> ObjPath {
+        let mut p = self.root.clone();
+        for part in rel.split('/').filter(|s| !s.is_empty()) {
+            p = p.join(part);
+        }
+        p
+    }
+
+    /// `rel` of an object path under the root (inverse of [`Remote::path`]).
+    pub fn rel(&self, p: &ObjPath) -> Option<String> {
+        let parts: Vec<_> = p.prefix_match(&self.root)?.map(|s| s.as_ref().to_string()).collect();
+        Some(parts.join("/"))
+    }
+
+    /// Run an object-store future to completion from synchronous code.
+    pub fn block<F>(&self, f: F) -> F::Output
+    where
+        F: Future + Send + 'static,
+        F::Output: Send + 'static,
+    {
+        // Wait on a plain channel, not the task's JoinHandle: polling a
+        // JoinHandle from inside a Tokio task counts against that task's
+        // cooperative budget, which never refills while we block, so after
+        // ~128 calls the handle would report "not ready" forever (busy loop).
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        runtime().spawn(async move {
+            let _ = tx.send(f.await);
+        });
+        rx.recv().expect("object-store task panicked")
+    }
+
+    /// Read a JSON object and its version; `None` if it doesn't exist.
+    pub fn get_json<T: DeserializeOwned + Send + 'static>(
+        &self,
+        rel: &str,
+    ) -> Result<Option<(T, UpdateVersion)>> {
+        let (store, path) = (self.store.clone(), self.path(rel));
+        let shown = format!("{}/{rel}", self.url());
+        self.block(async move {
+            let r = match store.get_opts(&path, GetOptions::default()).await {
+                Ok(r) => r,
+                Err(object_store::Error::NotFound { .. }) => return Ok(None),
+                Err(e) => return Err(anyhow!(e).context(format!("reading {shown}"))),
+            };
+            let version =
+                UpdateVersion { e_tag: r.meta.e_tag.clone(), version: r.meta.version.clone() };
+            let bytes = r.bytes().await.with_context(|| format!("reading {shown}"))?;
+            let v = serde_json::from_slice(&bytes).with_context(|| format!("parsing {shown}"))?;
+            Ok(Some((v, version)))
+        })
+    }
+
+    /// Overwrite a JSON object unconditionally.
+    pub fn put_json<T: Serialize>(&self, rel: &str, v: &T) -> Result<()> {
+        let body = serde_json::to_vec_pretty(v)?;
+        let (store, path) = (self.store.clone(), self.path(rel));
+        let shown = format!("{}/{rel}", self.url());
+        self.block(async move {
+            store
+                .put(&path, PutPayload::from(body))
+                .await
+                .with_context(|| format!("writing {shown}"))
+        })?;
+        Ok(())
+    }
+
+    /// Read-modify-write a JSON object atomically: `f` gets the current value
+    /// (`None` if absent) and returns the new one, or `None` to leave it
+    /// unchanged. Retried on conflicts, so `f` must be repeatable. Returns the
+    /// value as stored afterwards.
+    pub fn update_json<T, F>(&self, rel: &str, mut f: F) -> Result<Option<T>>
+    where
+        T: Serialize + DeserializeOwned + Clone + Send + 'static,
+        F: FnMut(Option<&T>) -> Result<Option<T>>,
+    {
+        let shown = format!("{}/{rel}", self.url());
+        for attempt in 0..CAS_ATTEMPTS {
+            let current = self.get_json::<T>(rel)?;
+            let Some(new) = f(current.as_ref().map(|(v, _)| v))? else {
+                return Ok(current.map(|(v, _)| v));
+            };
+            let mode = match &current {
+                Some((_, version)) => PutMode::Update(version.clone()),
+                None => PutMode::Create,
+            };
+            let body = serde_json::to_vec_pretty(&new)?;
+            let (store, path) = (self.store.clone(), self.path(rel));
+            let r = self.block(async move {
+                store.put_opts(&path, PutPayload::from(body), PutOptions::from(mode)).await
+            });
+            match r {
+                Ok(_) => return Ok(Some(new)),
+                Err(object_store::Error::Precondition { .. })
+                | Err(object_store::Error::AlreadyExists { .. }) => {
+                    // another writer won; back off a little (jittered) and retry
+                    let ms = 5 + (attempt as u64).min(20) * 10 + jitter() % 50;
+                    std::thread::sleep(Duration::from_millis(ms));
+                }
+                Err(e @ object_store::Error::NotImplemented { .. })
+                | Err(e @ object_store::Error::NotSupported { .. }) => {
+                    return Err(anyhow!(e)).with_context(|| {
+                        format!(
+                            "writing {shown}: this storage does not support conditional writes, \
+                             which a shared lake needs (S3: set storage.options.aws_conditional_put = \"etag\")"
+                        )
+                    });
+                }
+                Err(e) => return Err(anyhow!(e)).with_context(|| format!("writing {shown}")),
+            }
+        }
+        bail!("writing {shown}: gave up after {CAS_ATTEMPTS} conflicting concurrent updates")
+    }
+
+    /// ETag of an object (cheap change detection); `None` if absent.
+    pub fn etag(&self, rel: &str) -> Result<Option<String>> {
+        let (store, path) = (self.store.clone(), self.path(rel));
+        self.block(async move {
+            match store.head(&path).await {
+                Ok(m) => Ok(Some(m.e_tag.unwrap_or_else(|| m.last_modified.to_rfc3339()))),
+                Err(object_store::Error::NotFound { .. }) => Ok(None),
+                Err(e) => Err(anyhow!(e)),
+            }
+        })
+    }
+
+    /// Upload a local file (multipart for large files). Returns its size.
+    pub fn upload(&self, local: &Path, rel: &str) -> Result<u64> {
+        let (store, path, local) = (self.store.clone(), self.path(rel), local.to_path_buf());
+        let shown = format!("{}/{rel}", self.url());
+        self.block(async move {
+            use tokio::io::AsyncWriteExt;
+            let mut src = tokio::fs::File::open(&local)
+                .await
+                .with_context(|| format!("opening {}", local.display()))?;
+            let mut dst = object_store::buffered::BufWriter::new(store, path);
+            let n = tokio::io::copy(&mut src, &mut dst).await;
+            match n {
+                Ok(n) => {
+                    dst.shutdown().await.with_context(|| format!("uploading {shown}"))?;
+                    Ok(n)
+                }
+                Err(e) => {
+                    let _ = dst.abort().await;
+                    Err(anyhow!(e)).with_context(|| format!("uploading {shown}"))
+                }
+            }
+        })
+    }
+
+    /// Every object under `rel` (recursively).
+    pub fn list(&self, rel: &str) -> Result<Vec<ObjectMeta>> {
+        let (store, path) = (self.store.clone(), self.path(rel));
+        let shown = format!("{}/{rel}", self.url());
+        self.block(async move {
+            store
+                .list(Some(&path))
+                .try_collect::<Vec<_>>()
+                .await
+                .with_context(|| format!("listing {shown}"))
+        })
+    }
+
+    /// Delete objects (missing ones are fine). Returns how many failed, with
+    /// the first error.
+    pub fn delete(&self, paths: Vec<ObjPath>) -> (usize, Option<String>) {
+        if paths.is_empty() {
+            return (0, None);
+        }
+        let store = self.store.clone();
+        self.block(async move {
+            let s = futures::stream::iter(paths.into_iter().map(Ok)).boxed();
+            let results: Vec<_> = store.delete_stream(s).collect().await;
+            let mut failed = 0;
+            let mut first = None;
+            for r in results {
+                match r {
+                    Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                    Err(e) => {
+                        failed += 1;
+                        first.get_or_insert_with(|| e.to_string());
+                    }
+                }
+            }
+            (failed, first)
+        })
+    }
+
+    /// Parquet footer row count of an object (deep verify): reads only the
+    /// footer, so a truncated or corrupt file is an error.
+    pub fn parquet_rows(&self, rel: &str, size: u64) -> Result<u64> {
+        use datafusion::parquet::file::metadata::ParquetMetaDataReader;
+        let (store, path) = (self.store.clone(), self.path(rel));
+        self.block(async move {
+            anyhow::ensure!(size >= 12, "{size} bytes: too small for Parquet");
+            let tail = store.get_range(&path, size - 8..size).await?;
+            anyhow::ensure!(&tail[4..] == b"PAR1", "no Parquet footer");
+            let len = u32::from_le_bytes(tail[..4].try_into().unwrap()) as u64;
+            anyhow::ensure!(len + 12 <= size, "footer length {len} exceeds the file");
+            let meta = store.get_range(&path, size - 8 - len..size - 8).await?;
+            let m = ParquetMetaDataReader::decode_metadata(&meta)?;
+            Ok(m.file_metadata().num_rows() as u64)
+        })
+    }
+
+    pub fn store(&self) -> &Arc<dyn ObjectStore> {
+        &self.store
+    }
+}
+
+fn jitter() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0)
+}
+
+/// A name no other writer uses: `<unix-ms hex>-<pid hex>-<counter>-<nanos hex>`.
+pub fn run_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let now =
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+    format!(
+        "{:x}-{:x}-{}-{:x}",
+        now.as_millis(),
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed),
+        now.subsec_nanos()
+    )
+}
+
+fn build_store(spec: &StorageSpec) -> Result<Arc<dyn ObjectStore>> {
+    let (base, _) = split_url(&spec.url)?;
+    let u = Url::parse(spec.url.trim_end_matches('/'))?;
+    let (scheme, _) = object_store::ObjectStoreScheme::parse(&u)?;
+    use object_store::ObjectStoreScheme as S;
+    macro_rules! build {
+        ($b:ty) => {{
+            let mut b = <$b>::from_env().with_url(base.as_str());
+            for (k, v) in &spec.options {
+                let key = k.to_ascii_lowercase().parse().map_err(|_| {
+                    anyhow!("storage.options: unknown option `{k}` for {}", base.scheme())
+                })?;
+                b = b.with_config(key, v);
+            }
+            Arc::new(b.build().with_context(|| format!("connecting to {}", spec.url))?)
+                as Arc<dyn ObjectStore>
+        }};
+    }
+    Ok(match scheme {
+        S::AmazonS3 => build!(object_store::aws::AmazonS3Builder),
+        S::GoogleCloudStorage => build!(object_store::gcp::GoogleCloudStorageBuilder),
+        S::MicrosoftAzure => build!(object_store::azure::MicrosoftAzureBuilder),
+        other => bail!("unsupported storage {other:?}"),
+    })
+}
+
+/// Whether an option name holds a secret (masked in `config show`).
+pub fn is_secret_option(k: &str) -> bool {
+    let k = k.to_ascii_lowercase();
+    ["secret", "token", "password", "key", "sas", "credential"]
+        .iter()
+        .any(|s| k.contains(s) && !k.ends_with("_id") && !k.contains("key_id"))
+}
+
+/// What [`push`] did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct PushReport {
+    pub days: usize,
+    pub bytes: u64,
+    /// Already in the bucket (same source file).
+    pub skipped: usize,
+    /// In the local manifest but without files on disk.
+    pub missing: usize,
+}
+
+/// Copy a local lake into a remote one, day by day through the normal commit
+/// protocol (safe while others use the bucket; resumable: days already there
+/// from the same source file are skipped). `progress` gets each day's bytes.
+pub fn push(
+    local: &crate::lake::Lake,
+    dst: &crate::lake::Lake,
+    jobs: usize,
+    progress: &(dyn Fn(u64) + Sync),
+) -> Result<PushReport> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+    anyhow::ensure!(!local.is_remote() && dst.is_remote(), "push copies a local lake to storage");
+    let m = local.load_manifest()?;
+    let have = dst.load_manifest()?;
+    let mut work = vec![];
+    let mut report = PushReport::default();
+    for (table, days) in &m.tables {
+        if let Some(meta) = local.read_table_meta(table)? {
+            dst.update_table_meta(table, |cur| {
+                let Some(cur) = cur else { return Ok(Some(meta.clone())) };
+                anyhow::ensure!(
+                    cur.prefix == meta.prefix,
+                    "table `{table}` in {} holds `{}`, not `{}`",
+                    dst.location(),
+                    cur.prefix,
+                    meta.prefix
+                );
+                for (col, ty) in &meta.columns {
+                    if let Some(other) = cur.columns.get(col).filter(|o| *o != ty) {
+                        bail!(
+                            "table `{table}`: column `{col}` is {ty} locally but {other} in {}",
+                            dst.location()
+                        );
+                    }
+                }
+                let mut new = cur.clone();
+                for (col, ty) in &meta.columns {
+                    new.columns.entry(col.clone()).or_insert_with(|| ty.clone());
+                }
+                if !meta.sort_known || (new.sort_known && new.sorted_by != meta.sorted_by) {
+                    new.sorted_by.clear();
+                }
+                Ok((new != *cur).then_some(new))
+            })?;
+        }
+        for (date, e) in days {
+            let there = have.get(table, *date).is_some_and(|d| {
+                d.etag == e.etag && d.remote_size == e.remote_size && !d.files.is_empty()
+            });
+            if there {
+                report.skipped += 1;
+            } else if !local.has_partition(table, *date) {
+                report.missing += 1;
+            } else {
+                work.push((table.clone(), *date, e.clone()));
+            }
+        }
+    }
+    let next = AtomicUsize::new(0);
+    let out = Mutex::new((report, None::<anyhow::Error>));
+    std::thread::scope(|s| {
+        for _ in 0..jobs.clamp(1, 64).min(work.len().max(1)) {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                let Some((table, date, e)) = work.get(i) else { break };
+                if out.lock().unwrap().1.is_some() {
+                    break;
+                }
+                let dir = local.partition_dir(table, *date);
+                match dst.commit_day(&dir, table, *date, e.clone()) {
+                    Ok(_) => {
+                        let mut o = out.lock().unwrap();
+                        o.0.days += 1;
+                        o.0.bytes += e.parquet_bytes;
+                        progress(e.parquet_bytes);
+                    }
+                    Err(err) => {
+                        let mut o = out.lock().unwrap();
+                        o.1.get_or_insert(err.context(format!("{table} {date}")));
+                    }
+                }
+            });
+        }
+    });
+    let (report, err) = out.into_inner().unwrap();
+    match err {
+        Some(e) => Err(e),
+        None => Ok(report),
+    }
+}
+
+/// A file the manifest no longer references, deletable after [`GC_GRACE`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Garbage {
+    /// Path relative to the lake root.
+    pub path: String,
+    pub since: DateTime<Utc>,
+}
+
+/// The object store the query engine reads through: lists under the lake
+/// show only committed files (see the module docs). Everything else passes
+/// through.
+#[derive(Debug)]
+pub struct CommittedFiles {
+    inner: Arc<dyn ObjectStore>,
+    lake_prefix: ObjPath,
+    visible: Arc<RwLock<HashSet<ObjPath>>>,
+}
+
+impl CommittedFiles {
+    pub fn new(inner: Arc<dyn ObjectStore>, lake_prefix: ObjPath) -> Self {
+        Self { inner, lake_prefix, visible: Default::default() }
+    }
+
+    /// Replace the set of visible files (after re-reading the manifest).
+    pub fn set_visible(&self, files: HashSet<ObjPath>) {
+        *self.visible.write().unwrap() = files;
+    }
+
+    fn keep(&self, m: &ObjectMeta) -> bool {
+        m.location.prefix_match(&self.lake_prefix).is_none()
+            || self.visible.read().unwrap().contains(&m.location)
+    }
+}
+
+impl fmt::Display for CommittedFiles {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "CommittedFiles({})", self.inner)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for CommittedFiles {
+    async fn put_opts(
+        &self,
+        l: &ObjPath,
+        p: PutPayload,
+        o: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        self.inner.put_opts(l, p, o).await
+    }
+    async fn put_multipart_opts(
+        &self,
+        l: &ObjPath,
+        o: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(l, o).await
+    }
+    async fn get_opts(&self, l: &ObjPath, o: GetOptions) -> object_store::Result<GetResult> {
+        self.inner.get_opts(l, o).await
+    }
+    async fn get_ranges(
+        &self,
+        l: &ObjPath,
+        ranges: &[Range<u64>],
+    ) -> object_store::Result<Vec<Bytes>> {
+        self.inner.get_ranges(l, ranges).await
+    }
+    fn delete_stream(
+        &self,
+        locations: BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> BoxStream<'static, object_store::Result<ObjPath>> {
+        self.inner.delete_stream(locations)
+    }
+    fn list(&self, p: Option<&ObjPath>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        let (prefix, visible) = (self.lake_prefix.clone(), self.visible.clone());
+        self.inner
+            .list(p)
+            .try_filter(move |m| {
+                let keep = m.location.prefix_match(&prefix).is_none()
+                    || visible.read().unwrap().contains(&m.location);
+                futures::future::ready(keep)
+            })
+            .boxed()
+    }
+    async fn list_with_delimiter(&self, p: Option<&ObjPath>) -> object_store::Result<ListResult> {
+        let mut r = self.inner.list_with_delimiter(p).await?;
+        r.objects.retain(|m| self.keep(m));
+        Ok(r)
+    }
+    async fn copy_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        o: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, o).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use object_store::memory::InMemory;
+
+    fn remote() -> Remote {
+        Remote::from_store(Arc::new(InMemory::new()), "s3://bucket", "root/lake-x").unwrap()
+    }
+
+    #[test]
+    fn urls_split_into_bucket_and_root() {
+        let (base, root) = split_url("s3://my-bucket/a/b/").unwrap();
+        assert_eq!(base.as_str(), "s3://my-bucket");
+        assert_eq!(root.as_ref(), "a/b");
+        // domain-named GCS buckets contain dots
+        let (base, root) = split_url("gs://finint.cybint.io/massive").unwrap();
+        assert_eq!((base.as_str(), root.as_ref()), ("gs://finint.cybint.io", "massive"));
+        let (base, root) = split_url("gs://b").unwrap();
+        assert_eq!((base.as_str(), root.as_ref()), ("gs://b", ""));
+        assert!(split_url("file:///tmp/x").is_err());
+        assert!(split_url("not a url").is_err());
+    }
+
+    #[test]
+    fn paths_round_trip() {
+        let r = remote();
+        let p = r.path("lake/t/_table.json");
+        assert_eq!(p.as_ref(), "root/lake-x/lake/t/_table.json");
+        assert_eq!(r.rel(&p).unwrap(), "lake/t/_table.json");
+        assert_eq!(r.url(), "s3://bucket/root/lake-x");
+    }
+
+    #[test]
+    fn concurrent_updates_lose_nothing() {
+        let r = remote();
+        let threads: Vec<_> = (0..8)
+            .map(|t| {
+                let r = r.clone();
+                std::thread::spawn(move || {
+                    for i in 0..10 {
+                        r.update_json::<Vec<String>, _>("state/x.json", |cur| {
+                            let mut v = cur.cloned().unwrap_or_default();
+                            v.push(format!("{t}-{i}"));
+                            Ok(Some(v))
+                        })
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let (v, _) = r.get_json::<Vec<String>>("state/x.json").unwrap().unwrap();
+        assert_eq!(v.len(), 80);
+    }
+
+    #[tokio::test]
+    async fn blocking_calls_work_inside_a_runtime() {
+        // the crate calls the lake synchronously from async code
+        let r = remote();
+        r.put_json("a.json", &vec![1, 2, 3]).unwrap();
+        let (v, _) = r.get_json::<Vec<i32>>("a.json").unwrap().unwrap();
+        assert_eq!(v, vec![1, 2, 3]);
+        assert!(r.etag("a.json").unwrap().is_some());
+        assert!(r.etag("b.json").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn many_blocking_calls_from_one_task_do_not_spin() {
+        // regression: waiting on JoinHandles exhausted the task's coop budget
+        // after ~128 calls and then busy-looped forever
+        let r = remote();
+        r.put_json("a.json", &1).unwrap();
+        let t = std::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(r.etag("a.json").unwrap().is_some());
+        }
+        assert!(t.elapsed() < std::time::Duration::from_secs(30));
+    }
+
+    #[tokio::test]
+    async fn committed_files_hides_uncommitted_objects() {
+        let mem: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        for p in ["r/lake/t/date=1/a.parquet", "r/lake/t/date=1/b.parquet", "r/other.txt"] {
+            mem.put(&ObjPath::from(p), PutPayload::from_static(b"x")).await.unwrap();
+        }
+        let cf = CommittedFiles::new(mem, ObjPath::from("r/lake"));
+        cf.set_visible([ObjPath::from("r/lake/t/date=1/a.parquet")].into_iter().collect());
+        let all: Vec<String> =
+            cf.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
+        assert_eq!(all.len(), 2);
+        assert!(all.contains(&"r/lake/t/date=1/a.parquet".to_string()));
+        assert!(all.contains(&"r/other.txt".to_string()));
+        let d = cf.list_with_delimiter(Some(&ObjPath::from("r/lake/t/date=1"))).await.unwrap();
+        assert_eq!(d.objects.len(), 1);
+    }
+}

@@ -49,7 +49,7 @@ fn label(k: PruneKind) -> &'static str {
 pub fn run(a: PruneArgs, cfg: &Config) -> Result<()> {
     let dir = cfg.data_dir();
     anyhow::ensure!(dir.is_dir(), "data dir {} does not exist", dir.display());
-    let lake = Lake::new(dir);
+    let lake = Lake::for_config(cfg, dir)?;
     anyhow::ensure!(a.keep != Some(0), "--keep must be at least 1 day");
     let before = match (a.before, a.keep) {
         (Some(d), _) => Some(d),
@@ -98,6 +98,14 @@ pub fn run(a: PruneArgs, cfg: &Config) -> Result<()> {
         r.removed,
         r.empty_dirs
     );
+    if r.pending > 0 {
+        println!(
+            "{} file(s) in {} are deleted after an hour (queries may still read them); \
+             the next sync or prune removes them",
+            r.pending,
+            lake.location()
+        );
+    }
     for (p, e) in r.errors.iter().take(10) {
         eprintln!("  could not remove {}: {e}", p.display());
     }

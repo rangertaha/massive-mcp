@@ -13,6 +13,8 @@ configuration (secrets masked) and the files it came from.
 | `s3_bucket` | `flatfiles` | Flat Files bucket |
 | `rest_base_url` | `https://api.massive.com` | REST API base URL |
 | `data_dir` | platform data dir | Lake location (`MASSIVE_DATA_DIR`); must exist if set |
+| `storage.url` | empty | Keep the lake in a bucket: `gs://…`, `s3://…`, `az://…` (`MASSIVE_STORAGE_URL`); see [Storage](storage.md#cloud-storage-gcs-s3-azure) |
+| `storage.options.*` | none | object_store options, e.g. `google_service_account`, `aws_region`, `aws_endpoint` |
 | `download.s3_jobs` | `8` | Files downloaded at once |
 | `download.convert_jobs` | `0` (= CPU count) | CPU slots for parsing |
 | `download.rest_rps` | `5.0` | REST requests per second |

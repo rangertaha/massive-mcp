@@ -39,7 +39,7 @@ pub async fn run(a: BackfillArgs, cfg: &Config) -> Result<()> {
         cfg.download.s3_jobs = j;
     }
     let syncer = Syncer::new(&cfg)?;
-    let lake = Lake::new(cfg.data_dir());
+    let lake = Lake::for_config(&cfg, cfg.data_dir())?;
     let local = local_datasets(&lake)?;
     let targets: Vec<_> = if a.datasets.is_empty() {
         local

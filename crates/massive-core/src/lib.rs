@@ -7,6 +7,7 @@
 //! - [`flatfiles`] S3 listing / download
 //! - [`convert`]   csv.gz -> sorted zstd Parquet
 //! - [`lake`]      on-disk layout + manifest
+//! - [`remote`]    the lake in cloud object storage (S3, GCS, Azure)
 //! - [`backup`]    incremental mirror to/from external drives
 //! - [`sync`]      plan/run with bounded concurrency and progress events
 //! - [`engine`]    DataFusion session, read-only SQL, exports
@@ -24,6 +25,7 @@ pub mod flatfiles;
 pub mod format;
 pub mod lake;
 pub mod prune;
+pub mod remote;
 pub mod screens;
 pub mod sync;
 pub mod verify;

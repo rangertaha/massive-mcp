@@ -1,0 +1,209 @@
+//! A lake in object storage (an in-memory bucket standing in for GCS/S3):
+//! sync, query, concurrent writers, replacement, verify and prune.
+
+use std::io::Write;
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::NaiveDate;
+use flate2::write::GzEncoder;
+use massive_core::catalog;
+use massive_core::flatfiles::FlatFiles;
+use massive_core::lake::Lake;
+use massive_core::prune::{self, PruneRequest};
+use massive_core::remote::Remote;
+use massive_core::sync::NoProgress;
+use massive_core::{verify, Engine, SyncRequest, Syncer};
+use object_store::memory::InMemory;
+use object_store::path::Path as ObjPath;
+use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
+
+fn gz(body: &str) -> Vec<u8> {
+    let mut e = GzEncoder::new(Vec::new(), flate2::Compression::fast());
+    e.write_all(body.as_bytes()).unwrap();
+    e.finish().unwrap()
+}
+
+fn d(day: u32) -> NaiveDate {
+    NaiveDate::from_ymd_opt(2025, 1, day).unwrap()
+}
+
+/// Massive's flat files: `days` daily files with one row per ticker.
+async fn source(days: &[u32], close: f64) -> Arc<InMemory> {
+    let mem = Arc::new(InMemory::new());
+    for day in days {
+        let body = format!(
+            "ticker,volume,open,close,high,low,window_start,transactions\n\
+             AAPL,1,1,{close},1,1,1735828800000000000,1\nMSFT,1,1,{close},1,1,1735828800000000000,1\n"
+        );
+        let key = format!("us_stocks_sip/day_aggs_v1/2025/01/{}.csv.gz", d(*day));
+        mem.put(&ObjPath::from(key), PutPayload::from(gz(&body))).await.unwrap();
+    }
+    mem
+}
+
+/// One "machine": its own work dir, sharing `bucket`.
+fn machine(bucket: &Arc<dyn ObjectStore>) -> (tempfile::TempDir, Lake) {
+    let dir = tempfile::tempdir().unwrap();
+    let remote = Remote::from_store(bucket.clone(), "gs://bucket", "team/massive").unwrap();
+    let lake = Lake::new(dir.path()).with_remote(remote);
+    (dir, lake)
+}
+
+async fn sync(src: &Arc<InMemory>, lake: &Lake, force: bool) -> massive_core::sync::SyncReport {
+    let s = Syncer::with_parts(FlatFiles::from_store(src.clone()), lake.clone(), 4, 2);
+    let req = SyncRequest {
+        dataset: catalog::resolve("stocks_day").unwrap(),
+        from: d(1),
+        to: d(31),
+        force,
+    };
+    let plan = s.plan(&req).await.unwrap();
+    s.run(&req.dataset, &plan, Arc::new(NoProgress)).await.unwrap()
+}
+
+async fn count(e: &Engine) -> (i64, f64) {
+    let r = e.query("SELECT count(*) AS n, max(close) AS c FROM stocks_day", 10).await.unwrap();
+    let b = &r.batches[0];
+    let n = b.column(0).as_any().downcast_ref::<arrow_array::Int64Array>().unwrap().value(0);
+    let c = b.column(1).as_any().downcast_ref::<arrow_array::Float64Array>().unwrap().value(0);
+    (n, c)
+}
+
+mod arrow_array {
+    pub use massive_core::datafusion::arrow::array::{Float64Array, Int64Array};
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sync_query_replace_verify_prune() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let src = source(&[2, 3, 6], 10.0).await;
+    let (_a, lake) = machine(&bucket);
+
+    let r = sync(&src, &lake, false).await;
+    assert_eq!((r.files_ok, r.files_failed), (3, 0), "{:?}", r.errors);
+    // nothing written to the local data dir's lake
+    assert!(!lake.lake_dir().exists());
+    let m = lake.load_manifest().unwrap();
+    assert_eq!(m.coverage("stocks_day").files, 3);
+    assert!(lake.read_table_meta("stocks_day").unwrap().is_some());
+
+    let mut engine = Engine::open(lake.clone(), 0, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(engine.table_names(), ["stocks_day"]);
+    assert_eq!(count(&engine).await, (6, 10.0));
+
+    // up to date: nothing to fetch
+    assert_eq!(sync(&src, &lake, false).await.files_ok, 0);
+
+    // an upload nobody committed (a crashed or in-flight sync) is invisible
+    let committed = &m.tables["stocks_day"][&d(2)].files[0];
+    let dir = format!("team/massive/{}", Lake::partition_rel("stocks_day", d(2)));
+    let data = bucket.get(&ObjPath::from(format!("{dir}/{committed}"))).await.unwrap();
+    let data = data.bytes().await.unwrap();
+    bucket
+        .put(&ObjPath::from(format!("{dir}/stray-part-00000.parquet")), data.into())
+        .await
+        .unwrap();
+    assert_eq!(count(&engine).await, (6, 10.0));
+
+    // the source changes: a forced re-sync replaces the days; a running
+    // engine sees the new version after a refresh, never both
+    let src2 = source(&[2, 3, 6], 20.0).await;
+    let r = sync(&src2, &lake, true).await;
+    assert_eq!(r.files_ok, 3, "{:?}", r.errors);
+    assert!(engine.needs_refresh());
+    engine.refresh_if_changed().await.unwrap();
+    assert_eq!(count(&engine).await, (6, 20.0));
+    let m = lake.load_manifest().unwrap();
+    assert_eq!(m.garbage.len(), 3, "replaced files wait out the grace period");
+
+    // verify: data fine, the stray upload is an orphan
+    let v = verify::verify(&lake, true).unwrap();
+    assert_eq!((v.days, v.rows), (3, 6));
+    let kinds: Vec<_> = v.issues.iter().map(|i| (i.kind, i.date)).collect();
+    assert_eq!(kinds, vec![(verify::IssueKind::Orphan, Some(d(2)))]);
+
+    // a missing object is reported
+    let gone = &m.tables["stocks_day"][&d(3)].files[0];
+    let dir3 = format!("team/massive/{}", Lake::partition_rel("stocks_day", d(3)));
+    bucket.delete(&ObjPath::from(format!("{dir3}/{gone}"))).await.unwrap();
+    let v = verify::verify(&lake, false).unwrap();
+    assert!(v.issues.iter().any(|i| i.kind == verify::IssueKind::Missing && i.date == Some(d(3))));
+
+    // prune days before the 6th: gone from the manifest (and queries) at once,
+    // objects deleted after the grace period
+    let req = PruneRequest { before: Some(d(6)), ..Default::default() };
+    let plan = prune::plan(&lake, &req).unwrap();
+    assert_eq!(plan.items.len(), 2);
+    let r = prune::apply(&lake, &plan).unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!(r.pending, 3 + 2);
+    engine.refresh_if_changed().await.unwrap();
+    assert_eq!(count(&engine).await, (2, 20.0));
+
+    // dropping the table removes it from the engine
+    let req = PruneRequest { drop_tables: vec!["stocks_day".into()], ..Default::default() };
+    prune::apply(&lake, &prune::plan(&lake, &req).unwrap()).unwrap();
+    engine.refresh_if_changed().await.unwrap();
+    assert!(engine.table_names().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn machines_syncing_the_same_bucket_lose_nothing() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let days: Vec<u32> = (1..=31).collect();
+    let src = source(&days, 10.0).await;
+    let (_a, a) = machine(&bucket);
+    let (_b, b) = machine(&bucket);
+    // both download the whole month at once (forced, so they overlap fully)
+    let (ra, rb) = tokio::join!(sync(&src, &a, true), sync(&src, &b, true));
+    assert_eq!((ra.files_failed, rb.files_failed), (0, 0), "{:?} {:?}", ra.errors, rb.errors);
+    assert_eq!(ra.files_ok + rb.files_ok, 62);
+
+    let m = a.load_manifest().unwrap();
+    assert_eq!(m.coverage("stocks_day").files, 31);
+    // every day was committed twice: one version is live, the other garbage
+    assert_eq!(m.garbage.len(), 31);
+    let engine = Engine::open(b.clone(), 0, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(count(&engine).await, (62, 10.0), "no day counted twice");
+    let v = verify::verify(&a, true).unwrap();
+    assert!(v.ok(), "{:?}", v.issues);
+}
+
+#[tokio::test]
+async fn push_copies_a_local_lake() {
+    let src = source(&[2, 3], 10.0).await;
+    let dir = tempfile::tempdir().unwrap();
+    let local = Lake::new(dir.path());
+    let s = Syncer::with_parts(FlatFiles::from_store(src.clone()), local.clone(), 2, 2);
+    let req = SyncRequest {
+        dataset: catalog::resolve("stocks_day").unwrap(),
+        from: d(1),
+        to: d(31),
+        force: false,
+    };
+    let plan = s.plan(&req).await.unwrap();
+    s.run(&req.dataset, &plan, Arc::new(NoProgress)).await.unwrap();
+
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (_w, remote) = machine(&bucket);
+    let (l2, r2) = (local.clone(), remote.clone());
+    let r = tokio::task::spawn_blocking(move || massive_core::remote::push(&l2, &r2, 4, &|_| {}))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((r.days, r.skipped, r.missing), (2, 0, 0));
+    // resumable: a second push uploads nothing
+    let (l2, r2) = (local.clone(), remote.clone());
+    let again =
+        tokio::task::spawn_blocking(move || massive_core::remote::push(&l2, &r2, 4, &|_| {}))
+            .await
+            .unwrap()
+            .unwrap();
+    assert_eq!((again.days, again.skipped), (0, 2));
+
+    let engine = Engine::open(remote.clone(), 0, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(count(&engine).await, (4, 10.0));
+    // later syncs into the bucket see the pushed days as present
+    assert_eq!(sync(&src, &remote, false).await.files_ok, 0);
+}

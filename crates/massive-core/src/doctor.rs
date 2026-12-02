@@ -54,6 +54,25 @@ pub struct DoctorOptions {
     pub probe_access: bool,
 }
 
+/// Connect to the bucket and prove it takes the conditional writes a shared
+/// lake commits with (create, then update by ETag, then delete a probe).
+fn check_storage(
+    spec: &crate::remote::StorageSpec,
+    dir: std::path::PathBuf,
+) -> anyhow::Result<(Lake, String)> {
+    use anyhow::Context;
+    let remote = crate::remote::Remote::open(spec)?;
+    let probe = format!("state/.doctor-{}.json", crate::remote::run_id());
+    for n in 0..2u32 {
+        remote
+            .update_json::<u32, _>(&probe, |_| Ok(Some(n)))
+            .with_context(|| format!("writing a test object to {}", remote.url()))?;
+    }
+    remote.delete(vec![remote.path(&probe)]);
+    let detail = format!("{} (read, write and conditional update ok)", remote.url());
+    Ok((Lake::new(dir).with_remote(remote), detail))
+}
+
 fn check(name: &str, status: Status, detail: impl Into<String>) -> Check {
     Check { name: name.into(), status, detail: detail.into() }
 }
@@ -180,11 +199,35 @@ pub async fn run(cfg: &Config, opts: DoctorOptions) -> DoctorReport {
                     ),
                 ));
             }
-            let lake = Lake::new(dir);
-            let verified = tokio::task::spawn_blocking(move || crate::verify::verify(&lake, false))
-                .await
-                .map_err(anyhow::Error::from)
-                .and_then(|r| r);
+            let lake = match cfg.storage_spec() {
+                None => Some(Lake::new(dir)),
+                Some(spec) => {
+                    let dir = dir.clone();
+                    let r = tokio::task::spawn_blocking(move || check_storage(&spec, dir))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r);
+                    match r {
+                        Ok((lake, detail)) => {
+                            checks.push(check("cloud storage", Status::Ok, detail));
+                            Some(lake)
+                        }
+                        Err(e) => {
+                            checks.push(check("cloud storage", Status::Fail, format!("{e:#}")));
+                            None
+                        }
+                    }
+                }
+            };
+            let verified = match lake {
+                Some(lake) => {
+                    tokio::task::spawn_blocking(move || crate::verify::verify(&lake, false))
+                        .await
+                        .map_err(anyhow::Error::from)
+                        .and_then(|r| r)
+                }
+                None => Err(anyhow::anyhow!("cloud storage unavailable")),
+            };
             checks.push(match verified {
                 Ok(r) if r.ok() => check(
                     "lake",

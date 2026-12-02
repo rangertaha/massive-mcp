@@ -6,22 +6,74 @@
 //! <data_dir>/tmp/        (staging dirs for in-flight days; stale ones removed after 24h)
 //! <data_dir>/exports/    (spilled query results)
 //! ```
+//!
+//! With `storage.url` set, `lake/` and `state/manifest.json` live in a bucket
+//! instead (same layout below the URL) and the data dir keeps only `tmp/`,
+//! `exports/` and local caches. See [`crate::remote`] for how writes commit.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
+pub use crate::remote::Garbage;
+use crate::remote::{Remote, GC_GRACE, ORPHAN_AGE};
+
 #[derive(Debug, Clone)]
 pub struct Lake {
     root: PathBuf,
+    /// Where tables and the manifest live when not under `root`.
+    remote: Option<Remote>,
 }
+
+const MANIFEST_REL: &str = "state/manifest.json";
 
 impl Lake {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        Self { root: data_dir.into() }
+        Self { root: data_dir.into(), remote: None }
+    }
+
+    /// The lake `cfg` describes, with `data_dir` as its local working dir
+    /// (and its home, unless `storage.url` puts the data in a bucket).
+    pub fn for_config(cfg: &crate::Config, data_dir: impl Into<PathBuf>) -> Result<Self> {
+        let lake = Self::new(data_dir);
+        Ok(match cfg.storage_spec() {
+            Some(spec) => lake.with_remote(Remote::open(&spec)?),
+            None => lake,
+        })
+    }
+
+    /// Keep tables and the manifest in `remote`.
+    pub fn with_remote(mut self, remote: Remote) -> Self {
+        self.remote = Some(remote);
+        self
+    }
+
+    pub fn remote(&self) -> Option<&Remote> {
+        self.remote.as_ref()
+    }
+
+    pub fn is_remote(&self) -> bool {
+        self.remote.is_some()
+    }
+
+    /// Where the data lives, for messages: a URL or the local lake dir.
+    pub fn location(&self) -> String {
+        match &self.remote {
+            Some(r) => r.url(),
+            None => self.lake_dir().display().to_string(),
+        }
+    }
+
+    /// `lake/<table>/year=YYYY/month=MM/date=D`, relative to a remote root.
+    pub fn partition_rel(table: &str, date: NaiveDate) -> String {
+        format!("lake/{table}/year={}/month={:02}/date={date}", date.year(), date.month())
+    }
+
+    fn table_meta_rel(table: &str) -> String {
+        format!("lake/{table}/{TABLE_META}")
     }
 
     pub fn root(&self) -> &Path {
@@ -57,11 +109,148 @@ impl Lake {
         self.partition_dir(table, date).join("data.parquet")
     }
 
-    /// Whether a day has at least one Parquet file.
+    /// Whether a day has at least one Parquet file (remote: committed files).
     pub fn has_partition(&self, table: &str, date: NaiveDate) -> bool {
+        if self.remote.is_some() {
+            return self.load_manifest().is_ok_and(|m| {
+                m.get(table, date).is_some_and(|e| self.entry_installed(table, date, e))
+            });
+        }
         std::fs::read_dir(self.partition_dir(table, date)).is_ok_and(|rd| {
             rd.flatten().any(|e| e.path().extension().is_some_and(|x| x == "parquet"))
         })
+    }
+
+    /// Whether the files a manifest entry describes are in place. Remote
+    /// entries list their files (the manifest is the commit), local ones are
+    /// checked on disk.
+    pub fn entry_installed(&self, table: &str, date: NaiveDate, e: &ManifestEntry) -> bool {
+        match &self.remote {
+            Some(_) => !e.files.is_empty(),
+            None => self.has_partition(table, date),
+        }
+    }
+
+    /// Make a converted day (`staging`: a directory of part files) visible
+    /// and record it in the manifest. Local: swap the partition directory in,
+    /// then record. Remote: upload under fresh names, then commit them in the
+    /// manifest; the replaced version becomes garbage.
+    pub fn commit_day(
+        &self,
+        staging: &Path,
+        table: &str,
+        date: NaiveDate,
+        mut entry: ManifestEntry,
+    ) -> Result<ManifestEntry> {
+        let Some(remote) = &self.remote else {
+            self.install_partition(staging, table, date)?;
+            entry.files.clear();
+            self.update_manifest(|m| m.insert(table, date, entry.clone()))?;
+            return Ok(entry);
+        };
+        let mut parts: Vec<PathBuf> = std::fs::read_dir(staging)
+            .with_context(|| format!("reading {}", staging.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+            .collect();
+        parts.sort();
+        let dir = Self::partition_rel(table, date);
+        let run = crate::remote::run_id();
+        let mut uploaded = vec![];
+        let mut names = vec![];
+        for p in &parts {
+            let name = format!("{run}-{}", p.file_name().unwrap_or_default().to_string_lossy());
+            let rel = format!("{dir}/{name}");
+            if let Err(e) = remote.upload(p, &rel) {
+                remote.delete(uploaded);
+                return Err(e);
+            }
+            uploaded.push(remote.path(&rel));
+            names.push(name);
+        }
+        entry.files = names;
+        let now = Utc::now();
+        let committed = self.update_manifest(|m| {
+            if let Some(prev) = m.get(table, date) {
+                let replaced: Vec<Garbage> = prev
+                    .files
+                    .iter()
+                    .filter(|f| !entry.files.contains(f))
+                    .map(|f| Garbage { path: format!("{dir}/{f}"), since: now })
+                    .collect();
+                m.garbage.extend(replaced);
+            }
+            m.insert(table, date, entry.clone());
+        });
+        if let Err(e) = committed {
+            remote.delete(uploaded);
+            return Err(e);
+        }
+        Ok(entry)
+    }
+
+    /// Remote lakes: delete garbage older than [`GC_GRACE`] and, in `tables`
+    /// (all if empty), uploads no manifest references that are older than
+    /// [`ORPHAN_AGE`] (crashed runs). Local lakes: nothing to do.
+    pub fn collect_garbage(&self, tables: &[String]) -> Result<GcReport> {
+        let Some(remote) = &self.remote else { return Ok(GcReport::default()) };
+        let mut r = GcReport::default();
+        let now = Utc::now();
+        let grace = chrono::Duration::from_std(GC_GRACE)?;
+        let orphan_age = chrono::Duration::from_std(ORPHAN_AGE)?;
+
+        // 1. orphans: list first, then read the manifest, so a day committed
+        //    in between is seen as referenced.
+        let tables: Vec<String> = if tables.is_empty() {
+            let mut t: Vec<String> = self.load_manifest()?.tables.keys().cloned().collect();
+            t.extend(self.remote_table_dirs()?);
+            t.sort();
+            t.dedup();
+            t
+        } else {
+            tables.to_vec()
+        };
+        let mut listed = vec![];
+        for t in &tables {
+            listed.extend(remote.list(&format!("lake/{t}"))?);
+        }
+        let m = self.load_manifest()?;
+        let referenced = m.referenced_paths();
+        let orphans: Vec<_> = listed
+            .into_iter()
+            .filter(|o| o.location.extension() == Some("parquet"))
+            .filter(|o| now - o.last_modified > orphan_age)
+            .filter(|o| remote.rel(&o.location).is_some_and(|rel| !referenced.contains(&rel)))
+            .collect();
+        r.orphans = orphans.len();
+        r.bytes += orphans.iter().map(|o| o.size).sum::<u64>();
+        let (failed, err) = remote.delete(orphans.into_iter().map(|o| o.location).collect());
+        r.failed += failed;
+        r.error = r.error.or(err);
+
+        // 2. garbage past its grace period
+        let due: Vec<Garbage> =
+            m.garbage.iter().filter(|g| now - g.since > grace).cloned().collect();
+        r.pending = m.garbage.len() - due.len();
+        if !due.is_empty() {
+            let (failed, err) = remote.delete(due.iter().map(|g| remote.path(&g.path)).collect());
+            r.failed += failed;
+            r.error = r.error.or(err);
+            if failed == 0 {
+                self.update_manifest(|m| m.garbage.retain(|g| !due.contains(g)))?;
+                r.deleted = due.len();
+            }
+        }
+        Ok(r)
+    }
+
+    /// Table directories in the bucket (`lake/<table>/`).
+    fn remote_table_dirs(&self) -> Result<Vec<String>> {
+        let Some(remote) = &self.remote else { return Ok(vec![]) };
+        let (store, prefix) = (remote.store().clone(), remote.path("lake"));
+        let r = remote.block(async move { store.list_with_delimiter(Some(&prefix)).await })?;
+        Ok(r.common_prefixes.iter().filter_map(|p| p.filename().map(String::from)).collect())
     }
 
     /// Replace a day's partition directory with `staging` (a fully written
@@ -104,8 +293,23 @@ impl Lake {
         Ok(())
     }
 
-    /// Tables present on disk (directories under `lake/` containing at least one parquet file).
+    /// Tables present on disk (directories under `lake/` containing at least
+    /// one parquet file); remote: tables with committed days.
     pub fn tables(&self) -> Vec<String> {
+        if self.remote.is_some() {
+            return match self.load_manifest() {
+                Ok(m) => m
+                    .tables
+                    .iter()
+                    .filter(|(_, days)| days.values().any(|e| !e.files.is_empty()))
+                    .map(|(t, _)| t.clone())
+                    .collect(),
+                Err(e) => {
+                    tracing::warn!("listing tables in {}: {e:#}", self.location());
+                    vec![]
+                }
+            };
+        }
         let Ok(rd) = std::fs::read_dir(self.lake_dir()) else { return vec![] };
         let mut out: Vec<String> = rd
             .filter_map(|e| e.ok())
@@ -129,6 +333,9 @@ impl Lake {
     /// Table metadata; `Ok(None)` if missing, an error if present but corrupt
     /// (writers must not silently replace it with defaults).
     pub fn read_table_meta(&self, table: &str) -> Result<Option<TableMeta>> {
+        if let Some(r) = &self.remote {
+            return Ok(r.get_json(&Self::table_meta_rel(table))?.map(|(m, _)| m));
+        }
         let p = self.table_meta_path(table);
         match std::fs::read_to_string(&p) {
             Ok(s) => Ok(Some(
@@ -140,6 +347,9 @@ impl Lake {
     }
 
     pub fn save_table_meta(&self, table: &str, meta: &TableMeta) -> Result<()> {
+        if let Some(r) = &self.remote {
+            return r.put_json(&Self::table_meta_rel(table), meta);
+        }
         write_atomic(&self.table_meta_path(table), &serde_json::to_vec_pretty(meta)?)
     }
 
@@ -147,17 +357,68 @@ impl Lake {
         self.root.join("state").join("manifest.lock")
     }
 
-    /// Read-modify-write the manifest under an exclusive cross-process lock,
-    /// so concurrent syncs (threads, MCP jobs, separate CLI processes) never
-    /// lose each other's entries. Blocking: call from a blocking context.
-    pub fn update_manifest(&self, f: impl FnOnce(&mut Manifest)) -> Result<()> {
+    /// Read-modify-write a table's metadata atomically: `f` gets the current
+    /// value and returns the new one, or `None` to keep it. Local: under the
+    /// manifest lock. Remote: compare-and-swap, so `f` may run more than once.
+    /// Returns the metadata as stored afterwards.
+    pub fn update_table_meta(
+        &self,
+        table: &str,
+        mut f: impl FnMut(Option<&TableMeta>) -> Result<Option<TableMeta>>,
+    ) -> Result<Option<TableMeta>> {
+        if let Some(r) = &self.remote {
+            return r.update_json(&Self::table_meta_rel(table), f);
+        }
+        let _lock = FileLock::acquire(&self.manifest_lock_path())?;
+        let current = self.read_table_meta(table)?;
+        match f(current.as_ref())? {
+            Some(new) => {
+                self.save_table_meta(table, &new)?;
+                Ok(Some(new))
+            }
+            None => Ok(current),
+        }
+    }
+
+    /// Read-modify-write the manifest atomically, so concurrent syncs
+    /// (threads, MCP jobs, separate CLI processes, other machines sharing a
+    /// bucket) never lose each other's entries. Local: under an exclusive
+    /// cross-process lock. Remote: compare-and-swap, so `f` may run more than
+    /// once. Blocking: call from a blocking context.
+    pub fn update_manifest(&self, mut f: impl FnMut(&mut Manifest)) -> Result<()> {
+        if let Some(r) = &self.remote {
+            r.update_json::<Manifest, _>(MANIFEST_REL, |cur| {
+                let mut m = cur.cloned().unwrap_or_default();
+                f(&mut m);
+                Ok(Some(m))
+            })?;
+            return Ok(());
+        }
         let _lock = FileLock::acquire(&self.manifest_lock_path())?;
         let mut m = self.load_manifest()?;
         f(&mut m);
         self.save_manifest(&m)
     }
 
+    /// A value that changes whenever the manifest does (cheap: a HEAD
+    /// request or a file stat).
+    pub fn manifest_stamp(&self) -> Option<String> {
+        match &self.remote {
+            Some(r) => r.etag(MANIFEST_REL).unwrap_or_else(|e| {
+                tracing::warn!("checking {}: {e:#}", r.url());
+                None
+            }),
+            None => std::fs::metadata(self.manifest_path())
+                .and_then(|m| m.modified())
+                .ok()
+                .map(|t| format!("{t:?}")),
+        }
+    }
+
     pub fn load_manifest(&self) -> Result<Manifest> {
+        if let Some(r) = &self.remote {
+            return Ok(r.get_json(MANIFEST_REL)?.map(|(m, _)| m).unwrap_or_default());
+        }
         let p = self.manifest_path();
         if !p.exists() {
             // An interrupted replace (Windows: target removed, rename failed)
@@ -174,6 +435,9 @@ impl Lake {
     }
 
     pub fn save_manifest(&self, m: &Manifest) -> Result<()> {
+        if let Some(r) = &self.remote {
+            return r.put_json(MANIFEST_REL, m);
+        }
         let p = self.manifest_path();
         write_atomic(&p, serde_json::to_vec_pretty(m)?.as_slice())
     }
@@ -309,12 +573,19 @@ pub struct ManifestEntry {
     pub rows: u64,
     pub parquet_bytes: u64,
     pub converted_at: DateTime<Utc>,
+    /// Remote lakes: the day's part files (names inside the partition
+    /// directory). Listing them here is what makes them visible.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<String>,
 }
 
 /// `table -> date -> entry`
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Manifest {
     pub tables: BTreeMap<String, BTreeMap<NaiveDate, ManifestEntry>>,
+    /// Remote lakes: files no longer referenced, deleted after a grace period.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub garbage: Vec<Garbage>,
 }
 
 impl Manifest {
@@ -324,6 +595,57 @@ impl Manifest {
     pub fn insert(&mut self, table: &str, date: NaiveDate, e: ManifestEntry) {
         self.tables.entry(table.into()).or_default().insert(date, e);
     }
+
+    /// Remote lakes: every file path (relative to the root) the manifest
+    /// references, committed or awaiting deletion.
+    pub fn referenced_paths(&self) -> HashSet<String> {
+        let mut out: HashSet<String> = self.garbage.iter().map(|g| g.path.clone()).collect();
+        for (table, days) in &self.tables {
+            for (date, e) in days {
+                let dir = Lake::partition_rel(table, *date);
+                out.extend(e.files.iter().map(|f| format!("{dir}/{f}")));
+            }
+        }
+        out
+    }
+
+    /// Remove a day; its files (remote) become garbage.
+    pub fn remove_day(&mut self, table: &str, date: NaiveDate, now: DateTime<Utc>) {
+        let Some(days) = self.tables.get_mut(table) else { return };
+        if let Some(e) = days.remove(&date) {
+            let dir = Lake::partition_rel(table, date);
+            self.garbage
+                .extend(e.files.iter().map(|f| Garbage { path: format!("{dir}/{f}"), since: now }));
+        }
+        if days.is_empty() {
+            self.tables.remove(table);
+        }
+    }
+
+    /// Remove a table; its files (remote) become garbage.
+    pub fn remove_table(&mut self, table: &str, now: DateTime<Utc>) {
+        let dates: Vec<NaiveDate> =
+            self.tables.get(table).map(|d| d.keys().copied().collect()).unwrap_or_default();
+        for d in dates {
+            self.remove_day(table, d, now);
+        }
+        self.tables.remove(table);
+    }
+}
+
+/// What [`Lake::collect_garbage`] did.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct GcReport {
+    /// Replaced/pruned files deleted after their grace period.
+    pub deleted: usize,
+    /// Replaced/pruned files still in their grace period.
+    pub pending: usize,
+    /// Uploads of crashed runs deleted.
+    pub orphans: usize,
+    /// Bytes of orphans deleted (garbage sizes are not tracked).
+    pub bytes: u64,
+    pub failed: usize,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -370,6 +692,7 @@ mod tests {
                 rows: 7,
                 parquet_bytes: 1,
                 converted_at: Utc::now(),
+                files: vec![],
             },
         );
         let tmp = unique_tmp(&lake.manifest_path());
@@ -403,6 +726,7 @@ mod tests {
                                     rows: 1,
                                     parquet_bytes: 1,
                                     converted_at: Utc::now(),
+                                    files: vec![],
                                 },
                             )
                         })
@@ -450,6 +774,7 @@ mod tests {
                 rows: 10,
                 parquet_bytes: 5,
                 converted_at: Utc::now(),
+                files: vec![],
             },
         );
         lake.save_manifest(&m).unwrap();

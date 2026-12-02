@@ -65,7 +65,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Gaps across every local table (what `massive backfill --dry-run` shows).
-    let lake = massive_core::lake::Lake::new(cfg.data_dir());
+    let lake = massive_core::lake::Lake::for_config(&cfg, cfg.data_dir())?;
     for (ds, first) in local_datasets(&lake)? {
         let Some(from) = first else { continue };
         let plan = syncer
