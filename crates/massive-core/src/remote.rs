@@ -59,6 +59,13 @@ pub const ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);
 /// Conditional-update attempts before giving up (each conflict means another
 /// writer committed; contention is per commit, not per day).
 const CAS_ATTEMPTS: u32 = 200;
+/// Retries of network failures within one read-modify-write.
+const TRANSIENT_RETRIES: u32 = 6;
+
+/// A stored JSON object that doesn't parse: retrying won't help.
+fn is_parse_error(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.is::<serde_json::Error>())
+}
 
 /// Settings for a remote lake (`[storage]` in the config).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -237,8 +244,22 @@ impl Remote {
         F: FnMut(Option<&T>) -> Result<Option<T>>,
     {
         let shown = format!("{}/{rel}", self.url());
+        // Transient failures (timeouts, dropped connections) are retried too:
+        // the client can't retry a conditional write itself, since it may have
+        // gone through. Retrying re-reads and re-applies `f`, which callers
+        // keep idempotent, so a write that did land is simply seen as done.
+        let mut transient = 0u32;
         for attempt in 0..CAS_ATTEMPTS {
-            let current = self.get_json::<T>(rel)?;
+            let current = match self.get_json::<T>(rel) {
+                Ok(c) => c,
+                Err(e) if transient < TRANSIENT_RETRIES && !is_parse_error(&e) => {
+                    transient += 1;
+                    tracing::warn!("{e:#}; retrying");
+                    std::thread::sleep(Duration::from_secs(2u64.pow(transient)));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
             let Some(new) = f(current.as_ref().map(|(v, _)| v))? else {
                 return Ok(current.map(|(v, _)| v));
             };
@@ -268,6 +289,11 @@ impl Remote {
                         )
                     });
                 }
+                Err(e) if transient < TRANSIENT_RETRIES => {
+                    transient += 1;
+                    tracing::warn!("writing {shown}: {e}; retrying");
+                    std::thread::sleep(Duration::from_secs(2u64.pow(transient)));
+                }
                 Err(e) => return Err(anyhow!(e)).with_context(|| format!("writing {shown}")),
             }
         }
@@ -286,25 +312,29 @@ impl Remote {
         })
     }
 
-    /// Upload a local file (multipart for large files). Returns its size.
+    /// Upload a local file (multipart above [`PART_SIZE`]). Returns its size.
+    /// At most [`MAX_UPLOADS`] files upload at once process-wide, each with
+    /// [`PART_CONCURRENCY`] parts in flight, so many parallel syncs can't
+    /// open more connections than the uplink can serve (connects then time
+    /// out). A failed upload is aborted and retried.
     pub fn upload(&self, local: &Path, rel: &str) -> Result<u64> {
         let (store, path, local) = (self.store.clone(), self.path(rel), local.to_path_buf());
         let shown = format!("{}/{rel}", self.url());
         self.block(async move {
-            use tokio::io::AsyncWriteExt;
-            let mut src = tokio::fs::File::open(&local)
-                .await
-                .with_context(|| format!("opening {}", local.display()))?;
-            let mut dst = object_store::buffered::BufWriter::new(store, path);
-            let n = tokio::io::copy(&mut src, &mut dst).await;
-            match n {
-                Ok(n) => {
-                    dst.shutdown().await.with_context(|| format!("uploading {shown}"))?;
-                    Ok(n)
-                }
-                Err(e) => {
-                    let _ = dst.abort().await;
-                    Err(anyhow!(e)).with_context(|| format!("uploading {shown}"))
+            let mut attempt = 0u32;
+            loop {
+                let r = {
+                    let _slot = upload_slots().acquire().await?;
+                    upload_once(&store, &path, &local).await
+                };
+                match r {
+                    Ok(n) => return Ok(n),
+                    Err(e) if attempt + 1 < UPLOAD_ATTEMPTS => {
+                        attempt += 1;
+                        tracing::warn!("uploading {shown} (attempt {attempt}): {e:#}; retrying");
+                        tokio::time::sleep(Duration::from_secs(2u64.pow(attempt + 1))).await;
+                    }
+                    Err(e) => return Err(e.context(format!("uploading {shown}"))),
                 }
             }
         })
@@ -370,6 +400,44 @@ impl Remote {
     }
 }
 
+/// Multipart part size.
+const PART_SIZE: usize = 16 << 20;
+/// Parts in flight per upload.
+const PART_CONCURRENCY: usize = 2;
+/// Files uploading at once, process-wide.
+const MAX_UPLOADS: usize = 8;
+/// Tries per file.
+const UPLOAD_ATTEMPTS: u32 = 4;
+
+fn upload_slots() -> &'static tokio::sync::Semaphore {
+    static SLOTS: OnceLock<tokio::sync::Semaphore> = OnceLock::new();
+    SLOTS.get_or_init(|| tokio::sync::Semaphore::new(MAX_UPLOADS))
+}
+
+async fn upload_once(store: &Arc<dyn ObjectStore>, path: &ObjPath, local: &Path) -> Result<u64> {
+    use tokio::io::AsyncWriteExt;
+    let mut src = tokio::fs::File::open(local)
+        .await
+        .with_context(|| format!("opening {}", local.display()))?;
+    let mut dst =
+        object_store::buffered::BufWriter::with_capacity(store.clone(), path.clone(), PART_SIZE)
+            .with_max_concurrency(PART_CONCURRENCY);
+    let r = async {
+        let n = tokio::io::copy(&mut src, &mut dst).await?;
+        dst.shutdown().await?;
+        Ok::<_, std::io::Error>(n)
+    }
+    .await;
+    match r {
+        Ok(n) => Ok(n),
+        Err(e) => {
+            // don't leave a half-finished multipart upload behind (best effort)
+            let _ = dst.abort().await;
+            Err(anyhow!(e))
+        }
+    }
+}
+
 fn jitter() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -399,7 +467,20 @@ fn build_store(spec: &StorageSpec) -> Result<Arc<dyn ObjectStore>> {
     use object_store::ObjectStoreScheme as S;
     macro_rules! build {
         ($b:ty) => {{
-            let mut b = <$b>::from_env().with_url(base.as_str());
+            // Generous timeouts: big parts on a slow uplink, and connects
+            // queued behind busy connections. Options below can override.
+            let client = object_store::ClientOptions::new()
+                .with_connect_timeout(Duration::from_secs(30))
+                .with_timeout(Duration::from_secs(600));
+            let retry = object_store::RetryConfig {
+                max_retries: 10,
+                retry_timeout: Duration::from_secs(900),
+                ..Default::default()
+            };
+            let mut b = <$b>::from_env()
+                .with_url(base.as_str())
+                .with_client_options(client)
+                .with_retry(retry);
             for (k, v) in &spec.options {
                 let key = k.to_ascii_lowercase().parse().map_err(|_| {
                     anyhow!("storage.options: unknown option `{k}` for {}", base.scheme())
