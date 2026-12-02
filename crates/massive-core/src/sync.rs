@@ -97,7 +97,7 @@ impl Syncer {
     pub fn new(cfg: &Config) -> Result<Self> {
         let mut s = Self::with_parts(
             FlatFiles::new(cfg)?,
-            Lake::new(cfg.ensure_data_dir()?),
+            Lake::for_config(cfg, cfg.ensure_data_dir()?)?,
             cfg.download.s3_jobs.max(1),
             cfg.convert_jobs().max(1),
         );
@@ -174,7 +174,7 @@ impl Syncer {
                     || !matches!(
                         manifest.get(&req.dataset.table, f.date),
                         Some(e) if e.etag == f.etag && e.remote_size == f.size
-                            && self.lake.has_partition(&req.dataset.table, f.date)
+                            && self.lake.entry_installed(&req.dataset.table, f.date, e)
                     )
             })
             .collect();
@@ -202,6 +202,19 @@ impl Syncer {
         let tmp = self.lake.tmp_dir().join(&ds.table);
         std::fs::create_dir_all(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
         remove_stale_files(&tmp, std::time::Duration::from_secs(24 * 3600));
+        if self.lake.is_remote() {
+            // delete replaced files past their grace period and uploads of crashed runs
+            let (lake, table) = (self.lake.clone(), ds.table.clone());
+            match tokio::task::spawn_blocking(move || lake.collect_garbage(&[table])).await? {
+                Ok(gc) if gc.failed > 0 => tracing::warn!(
+                    "cleanup: {} object(s) could not be deleted: {}",
+                    gc.failed,
+                    gc.error.unwrap_or_default()
+                ),
+                Ok(_) => {}
+                Err(e) => tracing::warn!("cleanup of {}: {e:#}", self.lake.location()),
+            }
+        }
         let cpu = Arc::new(Semaphore::new(self.convert_jobs));
 
         let results: Vec<(NaiveDate, Result<ManifestEntry>)> = stream::iter(plan.files.clone())
@@ -304,8 +317,7 @@ impl Syncer {
                 }
             }
             let _cleanup = Cleanup(staging.clone());
-            let lock = || crate::lake::FileLock::acquire(&lake.manifest_lock_path());
-            let check_prefix = |meta: &Option<crate::lake::TableMeta>| -> Result<()> {
+            let check_prefix = |meta: Option<&crate::lake::TableMeta>| -> Result<()> {
                 if let Some(m) = meta {
                     anyhow::ensure!(
                         m.prefix == ds.prefix,
@@ -319,29 +331,28 @@ impl Syncer {
             };
             let stored = {
                 let meta = lake.read_table_meta(&ds.table)?;
-                check_prefix(&meta)?;
+                check_prefix(meta.as_ref())?;
                 meta.map(|m| m.columns).unwrap_or_default()
             };
-            // Settle column types under the lock: the first file of a new table
-            // fixes them; concurrent files adopt them instead of inferring their own.
+            // Settle column types atomically: the first file of a new table
+            // fixes them; concurrent files (and machines) adopt them instead
+            // of inferring their own.
             let mut resolve = |proposed: &BTreeMap<String, String>| {
-                let _l = lock()?;
-                let existing = lake.read_table_meta(&ds.table)?;
-                check_prefix(&existing)?;
-                let mut meta = existing.unwrap_or(crate::lake::TableMeta {
-                    prefix: ds.prefix.clone(),
-                    sorted_by: vec![],
-                    columns: Default::default(),
-                    sort_known: false,
-                });
-                let before = meta.columns.clone();
-                for (k, v) in proposed {
-                    meta.columns.entry(k.clone()).or_insert_with(|| v.clone());
-                }
-                if meta.columns != before || !lake.table_meta_path(&ds.table).exists() {
-                    lake.save_table_meta(&ds.table, &meta)?;
-                }
-                Ok(meta.columns)
+                let stored = lake.update_table_meta(&ds.table, |existing| {
+                    check_prefix(existing)?;
+                    let mut meta = existing.cloned().unwrap_or(crate::lake::TableMeta {
+                        prefix: ds.prefix.clone(),
+                        sorted_by: vec![],
+                        columns: Default::default(),
+                        sort_known: false,
+                    });
+                    let before = meta.columns.clone();
+                    for (k, v) in proposed {
+                        meta.columns.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                    Ok((meta.columns != before || existing.is_none()).then_some(meta))
+                })?;
+                Ok(stored.context("table meta vanished")?.columns)
             };
             let reader =
                 tokio_util::io::SyncIoBridge::new(tokio_util::io::StreamReader::new(stream));
@@ -361,10 +372,9 @@ impl Syncer {
 
             // Update the declared sort order BEFORE the day becomes visible:
             // the engine must never trust an order this file doesn't have.
-            {
-                let _l = lock()?;
-                let mut meta = lake.read_table_meta(&ds.table)?.context("table meta vanished")?;
-                check_prefix(&Some(meta.clone()))?;
+            lake.update_table_meta(&ds.table, |current| {
+                let mut meta = current.cloned().context("table meta vanished")?;
+                check_prefix(Some(&meta))?;
                 let before = meta.clone();
                 if !meta.sort_known {
                     meta.sorted_by = stats.sorted_by.clone();
@@ -372,11 +382,8 @@ impl Syncer {
                 } else if meta.sorted_by != stats.sorted_by {
                     meta.sorted_by.clear();
                 }
-                if meta != before {
-                    lake.save_table_meta(&ds.table, &meta)?;
-                }
-            }
-            lake.install_partition(&staging, &ds.table, file.date)?;
+                Ok((meta != before).then_some(meta))
+            })?;
 
             let entry = ManifestEntry {
                 key: file.key.clone(),
@@ -385,12 +392,9 @@ impl Syncer {
                 rows: stats.rows,
                 parquet_bytes: stats.parquet_bytes,
                 converted_at: Utc::now(),
+                files: vec![],
             };
-            let _l = lock()?;
-            let mut m = lake.load_manifest()?;
-            m.insert(&ds.table, file.date, entry.clone());
-            lake.save_manifest(&m)?;
-            Ok(entry)
+            lake.commit_day(&staging, &ds.table, file.date, entry)
         });
         // Forward download progress while the blocking task runs.
         let mut rx = rx;

@@ -24,7 +24,8 @@ tokio-util.workspace = true
 fs4.workspace = true
 reqwest.workspace = true
 bytes.workspace = true
+url.workspace = true
+async-trait.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
-async-trait = "0.1"

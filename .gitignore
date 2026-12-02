@@ -32,3 +32,11 @@ rustc-ice-*.txt
 
 # mdBook output
 /docs/book/book/
+
+# Local notes
+plans/
+PLAN.md
+*.plan.md
+
+# Cloud storage credentials
+*-key.json

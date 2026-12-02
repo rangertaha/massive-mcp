@@ -6,7 +6,7 @@
 //!    Windows `%APPDATA%\massive\config.toml`
 //! 3. local config: `./massive.toml` in the current directory (if present)
 //! 4. env vars: `MASSIVE_API_KEY`, `MASSIVE_S3_ACCESS_KEY`,
-//!    `MASSIVE_S3_SECRET_KEY`, `MASSIVE_DATA_DIR`
+//!    `MASSIVE_S3_SECRET_KEY`, `MASSIVE_DATA_DIR`, `MASSIVE_STORAGE_URL`
 //!
 //! `MASSIVE_CONFIG=<file>` replaces layers 2 and 3 with that single file.
 //! A relative `data_dir` is resolved against the directory of the file that sets it.
@@ -22,6 +22,7 @@ pub const ENV_API_KEY: &str = "MASSIVE_API_KEY";
 pub const ENV_S3_ACCESS_KEY: &str = "MASSIVE_S3_ACCESS_KEY";
 pub const ENV_S3_SECRET_KEY: &str = "MASSIVE_S3_SECRET_KEY";
 pub const ENV_DATA_DIR: &str = "MASSIVE_DATA_DIR";
+pub const ENV_STORAGE_URL: &str = "MASSIVE_STORAGE_URL";
 pub const ENV_CONFIG: &str = "MASSIVE_CONFIG";
 pub const LOCAL_FILE: &str = "massive.toml";
 
@@ -38,9 +39,26 @@ pub struct Config {
     pub rest_base_url: String,
     /// Root of the Parquet lake. Defaults to the platform data dir.
     pub data_dir: Option<PathBuf>,
+    /// Keep the lake in cloud object storage instead of `data_dir`.
+    pub storage: StorageConfig,
     pub download: DownloadConfig,
     pub query: QueryConfig,
     pub mcp: McpConfig,
+}
+
+/// `[storage]`: where the lake lives when it is not on a local disk.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StorageConfig {
+    /// `s3://bucket/prefix`, `gs://bucket/prefix` or `az://container/prefix`.
+    /// Empty = the lake is under `data_dir`. With a URL, `data_dir` only
+    /// holds staging, exports and caches.
+    pub url: String,
+    /// object_store options, e.g. `aws_region`, `aws_endpoint` (S3-compatible
+    /// services), `aws_access_key_id`, `google_service_account`,
+    /// `azure_storage_account_name`. Credentials are also read from the
+    /// standard `AWS_*` / `GOOGLE_*` / `AZURE_*` environment variables.
+    pub options: std::collections::BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +106,7 @@ impl Default for Config {
             s3_bucket: "flatfiles".into(),
             rest_base_url: "https://api.massive.com".into(),
             data_dir: None,
+            storage: StorageConfig::default(),
             download: DownloadConfig::default(),
             query: QueryConfig::default(),
             mcp: McpConfig::default(),
@@ -212,7 +231,7 @@ impl Config {
             "# massive user configuration (created automatically).\n\
              # A ./massive.toml in the working directory overrides keys set here.\n\
              # Env vars override both: {ENV_API_KEY}, {ENV_S3_ACCESS_KEY},\n\
-             # {ENV_S3_SECRET_KEY}, {ENV_DATA_DIR}.\n\
+             # {ENV_S3_SECRET_KEY}, {ENV_DATA_DIR}, {ENV_STORAGE_URL}.\n\
              # Keys: https://massive.com/dashboard/keys\n\
              #\n\
              # api_key = \"...\"         # REST API key\n\
@@ -276,6 +295,7 @@ impl Config {
             }
             Some(toml::Value::String(_)) => value.into(),
             Some(_) => anyhow::bail!("`{key}` is a section, not a value"),
+            None if parts.len() == 3 && parts[..2] == ["storage", "options"] => value.into(),
             None if parts.len() == 1 && OPTIONAL_KEYS.contains(&key) => value.into(),
             None => anyhow::bail!("unknown config key `{key}`"),
         };
@@ -348,6 +368,18 @@ impl Config {
         if let Some(v) = env(ENV_DATA_DIR) {
             self.data_dir = Some(PathBuf::from(v));
         }
+        if let Some(v) = env(ENV_STORAGE_URL) {
+            self.storage.url = v;
+        }
+    }
+
+    /// The remote lake, if `storage.url` is set.
+    pub fn storage_spec(&self) -> Option<crate::remote::StorageSpec> {
+        let url = self.storage.url.trim();
+        (!url.is_empty()).then(|| crate::remote::StorageSpec {
+            url: url.to_string(),
+            options: self.storage.options.clone(),
+        })
     }
 
     /// Semantic checks beyond what the types enforce. Run on every load and
@@ -439,6 +471,11 @@ impl Config {
         c.api_key = mask(&self.api_key);
         c.s3_access_key = mask(&self.s3_access_key);
         c.s3_secret_key = mask(&self.s3_secret_key);
+        for (k, v) in c.storage.options.iter_mut() {
+            if crate::remote::is_secret_option(k) {
+                *v = mask(&Some(v.clone())).unwrap_or_default();
+            }
+        }
         c
     }
 }

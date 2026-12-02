@@ -60,7 +60,7 @@ enum Command {
     Backup(commands::storage::MirrorArgs),
     /// Restore the lake from a backup dir.
     Restore(commands::storage::MirrorArgs),
-    /// Show or move the data dir (e.g. onto an external drive).
+    /// Show, move (e.g. onto an external drive) or push the lake to cloud storage.
     #[command(subcommand)]
     Storage(commands::storage::StorageCmd),
     /// Run the MCP server on stdio.

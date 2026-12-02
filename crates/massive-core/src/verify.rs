@@ -102,6 +102,9 @@ fn disk_dates(lake: &Lake, table: &str) -> BTreeSet<NaiveDate> {
 /// Check the lake. `deep` reads every Parquet footer (row counts, readability);
 /// otherwise only presence is checked (fast).
 pub fn verify(lake: &Lake, deep: bool) -> Result<VerifyReport> {
+    if lake.is_remote() {
+        return verify_remote(lake, deep);
+    }
     let manifest = lake.load_manifest()?;
     let mut r = VerifyReport::default();
     let mut tables: BTreeSet<String> = manifest.tables.keys().cloned().collect();
@@ -189,6 +192,102 @@ pub fn verify(lake: &Lake, deep: bool) -> Result<VerifyReport> {
     Ok(r)
 }
 
+/// [`verify`] for a lake in object storage: every file the manifest commits
+/// must exist with a readable footer (deep); uncommitted uploads are orphans
+/// (normal briefly while a sync uploads; removed by the next sync after a day).
+fn verify_remote(lake: &Lake, deep: bool) -> Result<VerifyReport> {
+    let remote = lake.remote().expect("remote lake");
+    // list before reading the manifest: a day committed in between is not
+    // reported as an orphan
+    let mut objects: BTreeMap<String, u64> = BTreeMap::new();
+    let listed: Vec<_> = remote.list("lake")?;
+    for o in listed {
+        if o.location.extension() == Some("parquet") {
+            if let Some(rel) = remote.rel(&o.location) {
+                objects.insert(rel, o.size);
+            }
+        }
+    }
+    let manifest = lake.load_manifest()?;
+    let referenced = manifest.referenced_paths();
+    let mut r = VerifyReport { tables: manifest.tables.len(), ..Default::default() };
+    for (table, entries) in &manifest.tables {
+        for (date, entry) in entries {
+            r.days += 1;
+            let dir = Lake::partition_rel(table, *date);
+            let issue = |kind, detail: String| Issue {
+                kind,
+                table: table.clone(),
+                date: Some(*date),
+                detail,
+            };
+            if entry.files.is_empty() {
+                r.issues.push(issue(IssueKind::Missing, "manifest lists no files".into()));
+                continue;
+            }
+            let missing: Vec<&String> = entry
+                .files
+                .iter()
+                .filter(|f| !objects.contains_key(&format!("{dir}/{f}")))
+                .collect();
+            if let Some(f) = missing.first() {
+                r.issues.push(issue(
+                    IssueKind::Missing,
+                    format!("{} of {} file(s) missing, e.g. {f}", missing.len(), entry.files.len()),
+                ));
+                continue;
+            }
+            r.files += entry.files.len();
+            if !deep {
+                r.rows += entry.rows;
+                continue;
+            }
+            let mut rows = 0u64;
+            let mut bad = None;
+            for f in &entry.files {
+                let rel = format!("{dir}/{f}");
+                match remote.parquet_rows(&rel, objects[&rel]) {
+                    Ok(n) => rows += n,
+                    Err(e) => {
+                        bad = Some(format!("{f}: {e:#}"));
+                        break;
+                    }
+                }
+            }
+            r.rows += rows;
+            if let Some(detail) = bad {
+                r.issues.push(issue(IssueKind::Unreadable, detail));
+            } else if rows != entry.rows {
+                r.issues.push(issue(
+                    IssueKind::RowMismatch,
+                    format!("{rows} rows in storage, manifest says {}", entry.rows),
+                ));
+            }
+        }
+    }
+    // uploads nothing references, per day
+    let mut orphans: BTreeMap<(String, Option<NaiveDate>), usize> = BTreeMap::new();
+    for rel in objects.keys().filter(|p| !referenced.contains(*p)) {
+        let mut parts = rel.split('/').skip(1);
+        let table = parts.next().unwrap_or_default().to_string();
+        let date = rel.split('/').find_map(|p| p.strip_prefix("date=")?.parse().ok());
+        *orphans.entry((table, date)).or_default() += 1;
+    }
+    for ((table, date), n) in orphans {
+        r.issues.push(Issue {
+            kind: IssueKind::Orphan,
+            table,
+            date,
+            detail: format!(
+                "{n} uncommitted file(s) in storage (normal while a sync uploads; \
+                 removed by the next sync once a day old)"
+            ),
+        });
+    }
+    r.issues.sort_by(|a, b| (a.kind, &a.table, a.date).cmp(&(b.kind, &b.table, b.date)));
+    Ok(r)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -202,6 +301,7 @@ mod tests {
             rows,
             parquet_bytes: 1,
             converted_at: chrono::Utc::now(),
+            files: vec![],
         }
     }
 

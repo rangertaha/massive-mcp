@@ -236,14 +236,13 @@ impl MassiveServer {
         &self,
         Parameters(a): Parameters<VerifyArgs>,
     ) -> Result<Json<VerifyOutput>, String> {
-        let dir = self.cfg.data_dir();
+        let lake =
+            Lake::for_config(&self.cfg, self.cfg.data_dir()).map_err(|e| format!("{e:#}"))?;
         let deep = a.deep.unwrap_or(false);
-        let r = tokio::task::spawn_blocking(move || {
-            massive_core::verify::verify(&Lake::new(dir), deep)
-        })
-        .await
-        .map_err(|e| e.to_string())?
-        .map_err(|e| format!("{e:#}"))?;
+        let r = tokio::task::spawn_blocking(move || massive_core::verify::verify(&lake, deep))
+            .await
+            .map_err(|e| e.to_string())?
+            .map_err(|e| format!("{e:#}"))?;
         let hint = (!r.repairable().is_empty()).then(|| {
             "Re-download the affected days: ask the user to run `massive verify --repair`, or \
              sync_start those dates with force=true."

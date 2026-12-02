@@ -22,7 +22,7 @@ pub struct VerifyArgs {
 }
 
 pub async fn run(a: VerifyArgs, cfg: &Config) -> Result<()> {
-    let lake = Lake::new(cfg.ensure_data_dir()?);
+    let lake = Lake::for_config(cfg, cfg.ensure_data_dir()?)?;
     let deep = a.deep || a.repair;
     let r = verify::verify(&lake, deep)?;
     println!(

@@ -9,6 +9,11 @@
 //! files: an interruption leaves at worst orphan files, which the next prune
 //! (`--orphans`) or `verify` finds — never a manifest entry claiming data that
 //! is gone.
+//!
+//! Remote lakes (`storage.url`): removed days and tables become manifest
+//! garbage and their objects are deleted once no running query can still be
+//! reading them (see [`crate::remote::GC_GRACE`]); orphans are uploads no
+//! manifest entry references. `path` of a remote item is its object URL.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -86,6 +91,9 @@ pub struct PruneReport {
     pub empty_dirs: usize,
     /// Paths that could not be removed (e.g. open on Windows), with the error.
     pub errors: Vec<(PathBuf, String)>,
+    /// Remote lakes: removed files still in their grace period (deleted by a
+    /// later sync or prune).
+    pub pending: usize,
 }
 
 /// Total size of a file or directory tree.
@@ -172,7 +180,15 @@ pub fn plan(lake: &Lake, req: &PruneRequest) -> Result<PrunePlan> {
             path: dir,
         });
     }
-    for t in known.iter().filter(|t| !dropped.contains(t)) {
+    if let Some(remote) = lake.remote() {
+        for item in &mut items {
+            let t = item.table.as_deref().unwrap_or_default();
+            item.path = PathBuf::from(format!("{}/lake/{t}", remote.url()));
+            item.bytes = manifest.coverage(t).parquet_bytes;
+        }
+        remote_days_and_orphans(lake, &manifest, req, &dropped, &mut items)?;
+    }
+    for t in known.iter().filter(|t| !dropped.contains(t) && !lake.is_remote()) {
         let on_disk = disk_partitions(lake, t);
         let entries = manifest.tables.get(t);
         if let Some(cut) = req.before {
@@ -243,6 +259,63 @@ pub fn plan(lake: &Lake, req: &PruneRequest) -> Result<PrunePlan> {
     Ok(PrunePlan { items, bytes })
 }
 
+/// Remote part of [`plan`]: days before the cutoff come from the manifest,
+/// orphans from listing the bucket.
+fn remote_days_and_orphans(
+    lake: &Lake,
+    manifest: &crate::lake::Manifest,
+    req: &PruneRequest,
+    dropped: &BTreeSet<&String>,
+    items: &mut Vec<PruneItem>,
+) -> Result<()> {
+    let remote = lake.remote().expect("remote lake");
+    if let Some(cut) = req.before {
+        for (t, days) in &manifest.tables {
+            if dropped.contains(t) || !(req.tables.is_empty() || req.tables.contains(t)) {
+                continue;
+            }
+            for (d, e) in days.range(..cut) {
+                items.push(PruneItem {
+                    kind: PruneKind::Day,
+                    table: Some(t.clone()),
+                    date: Some(*d),
+                    path: PathBuf::from(format!("{}/{}", remote.url(), Lake::partition_rel(t, *d))),
+                    bytes: e.parquet_bytes,
+                });
+            }
+        }
+    }
+    if req.orphans {
+        // list before re-reading the manifest: a day committed in between is
+        // referenced, not orphaned; recent uploads may be a sync in progress
+        let listed = remote.list("lake")?;
+        let referenced = lake.load_manifest()?.referenced_paths();
+        let min_age = chrono::Duration::from_std(TMP_MIN_AGE)?;
+        let now = chrono::Utc::now();
+        for o in listed {
+            let Some(rel) = remote.rel(&o.location) else { continue };
+            if o.location.extension() != Some("parquet")
+                || referenced.contains(&rel)
+                || now - o.last_modified < min_age
+            {
+                continue;
+            }
+            let table = rel.split('/').nth(1).map(String::from);
+            if table.as_ref().is_some_and(|t| dropped.contains(t)) {
+                continue;
+            }
+            items.push(PruneItem {
+                kind: PruneKind::Orphan,
+                date: rel.split('/').find_map(|p| p.strip_prefix("date=")?.parse().ok()),
+                table,
+                path: PathBuf::from(format!("{}/{rel}", remote.url())),
+                bytes: o.size,
+            });
+        }
+    }
+    Ok(())
+}
+
 fn remove(p: &Path) -> std::io::Result<()> {
     match std::fs::symlink_metadata(p) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(p),
@@ -297,23 +370,56 @@ pub fn apply(lake: &Lake, plan: &PrunePlan) -> Result<PruneReport> {
         .filter_map(|i| Some((i.table.as_deref()?, i.date?)))
         .collect();
     if !drop.is_empty() || !days.is_empty() {
+        let now = chrono::Utc::now();
         lake.update_manifest(|m| {
             for t in &drop {
-                m.tables.remove(*t);
+                m.remove_table(t, now);
             }
             for (t, d) in &days {
-                if let Some(e) = m.tables.get_mut(*t) {
-                    e.remove(d);
-                    if e.is_empty() {
-                        m.tables.remove(*t);
-                    }
-                }
+                m.remove_day(t, *d, now);
             }
         })
         .context("updating the manifest")?;
     }
     // 2. delete the files
     let mut r = PruneReport::default();
+    if let Some(remote) = lake.remote() {
+        let mut orphans = vec![];
+        for i in &plan.items {
+            match i.kind {
+                // in the manifest's garbage now; deleted after the grace period
+                PruneKind::Table | PruneKind::Day => {
+                    r.removed += 1;
+                    r.bytes += i.bytes;
+                }
+                PruneKind::Orphan => {
+                    let url = i.path.to_string_lossy();
+                    let rel = url.strip_prefix(&format!("{}/", remote.url())).unwrap_or(&url);
+                    orphans.push((i, remote.path(rel)));
+                }
+                PruneKind::Export | PruneKind::Temp => match remove(&i.path) {
+                    Ok(()) => {
+                        r.removed += 1;
+                        r.bytes += i.bytes;
+                    }
+                    Err(e) => r.errors.push((i.path.clone(), e.to_string())),
+                },
+            }
+        }
+        let (failed, err) = remote.delete(orphans.iter().map(|(_, p)| p.clone()).collect());
+        if failed == 0 {
+            r.removed += orphans.len();
+            r.bytes += orphans.iter().map(|(i, _)| i.bytes).sum::<u64>();
+        } else {
+            r.errors.push((PathBuf::from(remote.url()), err.unwrap_or_default()));
+        }
+        let gc = lake.collect_garbage(&[]).context("deleting replaced files")?;
+        r.pending = gc.pending;
+        if let Some(e) = gc.error {
+            r.errors.push((PathBuf::from(remote.url()), e));
+        }
+        return Ok(r);
+    }
     for i in &plan.items {
         match remove(&i.path) {
             Ok(()) => {
@@ -340,6 +446,7 @@ mod tests {
             rows: 1,
             parquet_bytes: 1,
             converted_at: chrono::Utc::now(),
+            files: vec![],
         }
     }
 
