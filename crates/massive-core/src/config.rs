@@ -42,6 +42,8 @@ pub struct Config {
     /// Keep the lake in cloud object storage instead of `data_dir`.
     pub storage: StorageConfig,
     pub download: DownloadConfig,
+    /// Live WebSocket ingestion (`massive live`).
+    pub live: LiveConfig,
     pub query: QueryConfig,
     pub mcp: McpConfig,
 }
@@ -59,6 +61,44 @@ pub struct StorageConfig {
     /// `azure_storage_account_name`. Credentials are also read from the
     /// standard `AWS_*` / `GOOGLE_*` / `AZURE_*` environment variables.
     pub options: std::collections::BTreeMap<String, String>,
+}
+
+/// `[live]`: WebSocket feeds ingested into the lake by `massive live`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct LiveConfig {
+    /// Feeds to ingest: `stocks_minute`, `crypto_minute`, `forex_minute`,
+    /// `indices_values` (see `massive live run --help`).
+    pub feeds: Vec<String>,
+    /// Write buffered rows to the lake this often (seconds).
+    pub flush_secs: u64,
+    /// ... or as soon as this many rows are buffered.
+    pub max_buffer_rows: usize,
+    /// Real-time cluster.
+    pub realtime_url: String,
+    /// 15-minute delayed cluster.
+    pub delayed_url: String,
+    /// Markets read from the delayed cluster (the plan has no real-time
+    /// access to them): `stocks`, `indices`, `crypto`, `forex`, `options`.
+    pub delayed: Vec<String>,
+}
+
+impl Default for LiveConfig {
+    fn default() -> Self {
+        Self {
+            feeds: vec![
+                "stocks_minute".into(),
+                "crypto_minute".into(),
+                "forex_minute".into(),
+                "indices_values".into(),
+            ],
+            flush_secs: 900,
+            max_buffer_rows: 2_000_000,
+            realtime_url: "wss://socket.massive.com".into(),
+            delayed_url: "wss://delayed.massive.com".into(),
+            delayed: vec!["stocks".into(), "indices".into()],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -94,6 +134,10 @@ pub struct McpConfig {
     pub sync_allowlist: Vec<String>,
     /// Allow the agent to download tick data (trades / quotes: GBs per day).
     pub allow_tick_data: bool,
+    /// Allow the agent to export tables into folders (e.g. external drives).
+    pub allow_export: bool,
+    /// Allow the agent to start live WebSocket feeds.
+    pub allow_live: bool,
 }
 
 impl Default for Config {
@@ -108,6 +152,7 @@ impl Default for Config {
             data_dir: None,
             storage: StorageConfig::default(),
             download: DownloadConfig::default(),
+            live: LiveConfig::default(),
             query: QueryConfig::default(),
             mcp: McpConfig::default(),
         }
@@ -128,7 +173,14 @@ impl Default for QueryConfig {
 
 impl Default for McpConfig {
     fn default() -> Self {
-        Self { allow_sync: true, max_sync_gb: 50.0, sync_allowlist: vec![], allow_tick_data: false }
+        Self {
+            allow_sync: true,
+            max_sync_gb: 50.0,
+            sync_allowlist: vec![],
+            allow_tick_data: false,
+            allow_export: true,
+            allow_live: true,
+        }
     }
 }
 
@@ -408,6 +460,11 @@ impl Config {
             (1..=1024).contains(&self.download.s3_jobs),
             "download.s3_jobs must be between 1 and 1024 (got {})",
             self.download.s3_jobs
+        );
+        anyhow::ensure!(
+            self.live.flush_secs >= 10,
+            "live.flush_secs must be at least 10 (got {})",
+            self.live.flush_secs
         );
         anyhow::ensure!(
             self.download.convert_jobs <= 4096,

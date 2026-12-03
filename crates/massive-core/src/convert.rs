@@ -144,7 +144,7 @@ pub fn type_tag(t: &DataType) -> &'static str {
     }
 }
 
-fn tag_type(tag: &str) -> DataType {
+pub fn tag_type(tag: &str) -> DataType {
     match tag {
         "int64" => DataType::Int64,
         "float64" => DataType::Float64,

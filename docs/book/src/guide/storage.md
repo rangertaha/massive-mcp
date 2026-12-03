@@ -52,7 +52,8 @@ Object stores can't rename directories or hold locks, so a cloud lake commits
 changes through the manifest:
 
 - A sync uploads a day's Parquet files under names no other writer uses, then
-  adds them to `state/manifest.json` with a conditional write (generation
+  adds them to its table's manifest file (`state/manifest/<table>.json`)
+  with a conditional write (generation
   match on GCS, ETag on S3 and Azure). If another machine committed first,
   the sync re-reads the manifest and retries.
 - Queries only see files the manifest lists, so half-uploaded days and
@@ -79,6 +80,29 @@ An explicitly configured data dir is **never created implicitly**: if the
 drive isn't mounted, commands stop with an error instead of writing into the
 empty mount point on your system disk. To start a new lake in a new place,
 create the directory first (`mkdir -p …`).
+
+## Exporting to a folder or external drive
+
+```sh
+massive export /mnt/usb/market-data                              # everything
+massive export /mnt/usb/market-data --table stocks_day --from 2024-01-01
+massive export E:\market-data --table news --dry-run              # what would be copied
+```
+
+`export` copies tables, optionally limited to a date range, from the lake
+(local or in a bucket) into an existing folder. The folder becomes a
+self-contained lake in the standard Hive layout, readable by DuckDB, Polars,
+Spark or pandas, or by massive itself:
+
+```sh
+massive --data-dir /mnt/usb/market-data query "SELECT count(*) FROM stocks_day"
+```
+
+Running it again only copies days that are new or changed, so it also works
+as an incremental copy. Each day is staged and moved into place in one step,
+so an unplugged drive never leaves a half-written day behind. Agents can do
+the same through the MCP tools `export_plan`, `export_start`, `export_status`
+and `export_cancel`; set `mcp.allow_export = false` to turn that off.
 
 ## Backups
 

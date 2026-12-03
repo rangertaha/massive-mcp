@@ -91,6 +91,8 @@ pub struct Syncer {
     part_rows: usize,
     /// Set to stop in-flight conversions (see [`Syncer::cancel_handle`]).
     cancel: Arc<AtomicBool>,
+    /// REST client for datasets without flat files (news).
+    rest: Option<crate::news::Rest>,
 }
 
 impl Syncer {
@@ -102,6 +104,7 @@ impl Syncer {
             cfg.convert_jobs().max(1),
         );
         s.retries = cfg.download.retries;
+        s.rest = Some(crate::news::Rest::new(cfg)?);
         Ok(s)
     }
 
@@ -119,6 +122,7 @@ impl Syncer {
             retries: 5,
             part_rows: convert::ConvertOptions::default().part_rows,
             cancel: Arc::new(AtomicBool::new(false)),
+            rest: None,
         }
     }
 
@@ -138,6 +142,9 @@ impl Syncer {
     }
 
     pub async fn plan(&self, req: &SyncRequest) -> Result<SyncPlan> {
+        if crate::news::is_rest(&req.dataset.prefix) {
+            return self.plan_rest(req);
+        }
         let mut remote = self.ff.list_range(&req.dataset.prefix, req.from, req.to).await?;
         // Skip what the plan can't read (known from a cached access probe).
         let (mut outside_plan, mut access_note) = (0, None);
@@ -191,6 +198,63 @@ impl Syncer {
             access_note,
             remote_dates,
         })
+    }
+
+    /// Plan for a REST dataset: one "file" per day. Days already synced are
+    /// skipped (even empty ones) unless recent, when articles may still arrive.
+    fn plan_rest(&self, req: &SyncRequest) -> Result<SyncPlan> {
+        let today = Utc::now().date_naive();
+        let manifest = self.lake.load_manifest()?;
+        let days: Vec<NaiveDate> =
+            req.from.iter_days().take_while(|d| *d <= req.to.min(today)).collect();
+        let files: Vec<RemoteFile> = days
+            .iter()
+            .filter(|d| {
+                req.force
+                    || crate::news::is_recent(**d, today)
+                    || manifest.get(&req.dataset.table, **d).is_none()
+            })
+            .map(|d| RemoteFile {
+                key: format!("{}/{d}", req.dataset.prefix),
+                date: *d,
+                size: 0,
+                etag: None,
+            })
+            .collect();
+        Ok(SyncPlan {
+            table: req.dataset.table.clone(),
+            prefix: req.dataset.prefix.clone(),
+            from: req.from,
+            to: req.to,
+            files_to_fetch: files.len(),
+            files_up_to_date: days.len() - files.len(),
+            download_bytes: 0,
+            files,
+            outside_plan: 0,
+            access_note: None,
+            remote_dates: days,
+        })
+    }
+
+    /// Fetch and commit one day of a REST dataset.
+    async fn sync_rest_day(
+        &self,
+        ds: &Dataset,
+        file: &RemoteFile,
+        staging: &std::path::Path,
+        progress: &dyn Progress,
+    ) -> Result<ManifestEntry> {
+        let rest = self.rest.as_ref().context("no REST client configured")?;
+        let (articles, bytes) =
+            rest.day(file.date, &|n| progress.event(SyncEvent::BytesDownloaded(n))).await?;
+        anyhow::ensure!(!self.cancel.load(AtomicOrdering::Relaxed), "cancelled");
+        let (lake, ds, date, staging) =
+            (self.lake.clone(), ds.clone(), file.date, staging.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            crate::news::commit_day(&lake, &ds, date, articles, bytes, &staging)
+        })
+        .await
+        .context("news commit panicked")?
     }
 
     pub async fn run(
@@ -269,7 +333,11 @@ impl Syncer {
         // Part files are written to a unique staging dir (same filesystem as
         // the lake), then swapped into the partition in one rename.
         let staging = crate::lake::unique_tmp(&tmp.join(format!("{}", file.date)));
-        let result = self.stream_and_convert(ds, file, &staging, cpu, progress).await;
+        let result = if crate::news::is_rest(&ds.prefix) {
+            self.sync_rest_day(ds, file, &staging, progress).await
+        } else {
+            self.stream_and_convert(ds, file, &staging, cpu, progress).await
+        };
         let _ = tokio::fs::remove_dir_all(&staging).await;
         result
     }

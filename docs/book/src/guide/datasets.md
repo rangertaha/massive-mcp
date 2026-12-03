@@ -19,7 +19,39 @@ bucket. Each dataset becomes one table in your lake.
 | `forex_day`, `forex_minute`, `forex_quotes` | `global_forex/…` | Forex bars and quotes |
 | `indices_day`, `indices_minute` | `us_indices/…` | Index bars |
 
+| `news` | REST API (`/v2/reference/news`) | News articles since 2016, see below |
+
 `massive datasets --known` prints this list.
+
+## News
+
+News has no flat files; `news` is fetched from the REST API with your
+`api_key`, one partition per publication day (UTC), and otherwise works like
+any other table:
+
+```sh
+massive sync news --from 2016-06-01        # full history (~1 GB, about an hour)
+massive backfill news                      # catch up to today
+```
+
+```sql
+SELECT published_utc, publisher_name, title
+FROM news
+WHERE date >= '2024-05-01' AND array_has(tickers, 'AAPL')
+ORDER BY published_utc;
+
+-- per-ticker sentiment
+SELECT x['ticker'] AS ticker, x['sentiment'] AS sentiment, count(*) AS n
+FROM (SELECT unnest(insights) AS x FROM news WHERE date >= '2025-01-01')
+GROUP BY 1, 2 ORDER BY n DESC;
+```
+
+Columns: `id`, `published_utc`, `title`, `author`, `description`,
+`article_url`, `amp_url`, `image_url`, `publisher_name`,
+`publisher_homepage_url`, `tickers` and `keywords` (lists), `insights` (list
+of `{ticker, sentiment, sentiment_reasoning}`). Requests are rate-limited by
+`download.rest_rps`. The last three days are fetched again on every sync,
+because articles keep arriving after the fact.
 
 ## Anything else in the bucket
 

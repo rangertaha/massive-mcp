@@ -36,9 +36,14 @@ gs://bucket/prefix/
   lake/<table>/_table.json                          updated with conditional writes
   lake/<table>/year=YYYY/month=MM/date=YYYY-MM-DD/
     <run-id>-part-00000.parquet                     never overwritten
-  state/manifest.json                               the commit point (conditional writes)
+  state/manifest/<table>.json                       the commit point, one file per table
+                                                    (conditional writes)
 ```
 
+- A table's manifest file only changes when that table does, so commits stay
+  small and only syncs of the same table compete. A bucket written by an
+  older version (single `state/manifest.json`) is split automatically on
+  first use.
 - Each manifest entry lists its day's files (`files`). Only listed files are
   part of the table. Other readers, such as DuckDB or Spark, should read the
   file list from the manifest rather than list the directories, which can hold

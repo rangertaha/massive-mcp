@@ -94,7 +94,7 @@ cli-docs: release ## Regenerate the CLI reference page from `--help`
 	  echo "# CLI reference"; echo; \
 	  echo "<!-- Captured from \`massive --help\` / \`massive <command> --help\`. Regenerate with \`make cli-docs\`. -->"; \
 	  echo; echo "## massive"; echo; echo '```text'; $(BIN) --help; echo '```'; \
-	  for c in config datasets sync backfill query bars indicators market screen analyze doctor verify prune backup restore storage mcp "config set" "storage move" "storage push"; do \
+	  for c in config datasets sync backfill query bars indicators market screen analyze doctor verify prune backup restore storage mcp "config set" "storage move" "storage push" export live "live run" "live install-service"; do \
 	    echo; echo "## massive $$c"; echo; echo '```text'; $(BIN) $$c --help; echo '```'; \
 	  done; \
 	} > $(BOOK_DIR)/src/reference/cli.md

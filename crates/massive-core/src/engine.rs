@@ -98,18 +98,23 @@ struct Fingerprint {
 impl Fingerprint {
     fn current(lake: &Lake) -> Self {
         let manifest = lake.manifest_stamp();
-        let tables = lake
-            .tables()
-            .into_iter()
-            .map(|t| {
-                let meta = if lake.is_remote() {
-                    lake.load_table_meta(&t).and_then(|m| serde_json::to_string(&m).ok())
-                } else {
-                    std::fs::read_to_string(lake.table_meta_path(&t)).ok()
-                };
-                (t, meta)
-            })
-            .collect();
+        let names = lake.tables();
+        let tables = if lake.is_remote() {
+            let metas = lake.load_table_metas(&names);
+            names
+                .into_iter()
+                .zip(metas)
+                .map(|(t, m)| (t, m.and_then(|m| serde_json::to_string(&m).ok())))
+                .collect()
+        } else {
+            names
+                .into_iter()
+                .map(|t| {
+                    let meta = std::fs::read_to_string(lake.table_meta_path(&t)).ok();
+                    (t, meta)
+                })
+                .collect()
+        };
         Self { tables, manifest }
     }
 }
@@ -186,7 +191,17 @@ impl Engine {
 
     /// Build a table's provider (lists files, infers the schema) without
     /// touching the session, so the swap below is instant.
-    async fn provider(&self, table: &str) -> Result<Arc<ListingTable>> {
+    ///
+    /// The schema is read from the newest day only (`latest`): reading every
+    /// file's footer costs one request per file on a bucket (minutes for a
+    /// big lake), and a table's column types are pinned by `_table.json`, so
+    /// all its days agree.
+    async fn provider(
+        &self,
+        table: &str,
+        meta: Option<crate::lake::TableMeta>,
+        latest: Option<chrono::NaiveDate>,
+    ) -> Result<Arc<ListingTable>> {
         let mut opts = ListingOptions::new(Arc::new(ParquetFormat::default()))
             .with_file_extension(".parquet")
             .with_table_partition_cols(vec![
@@ -195,7 +210,7 @@ impl Engine {
                 ("date".into(), DataType::Date32),
             ]);
         // Files sorted by (ticker, ts) let window functions / ORDER BY skip re-sorting.
-        if let Some(meta) = self.lake.load_table_meta(table) {
+        if let Some(meta) = meta {
             if meta.sort_known && !meta.sorted_by.is_empty() {
                 let order =
                     meta.sorted_by.iter().map(|c| col(c.as_str()).sort(true, false)).collect();
@@ -206,7 +221,17 @@ impl Engine {
             Some(r) => ListingTableUrl::parse(format!("{}/lake/{table}/", r.url()))?,
             None => ListingTableUrl::parse(dir_path(&self.lake.table_dir(table))?)?,
         };
-        let schema = opts.infer_schema(&self.ctx.state(), &url).await?;
+        let sample = match latest {
+            Some(d) => {
+                let rel = Lake::partition_rel(table, d);
+                match self.lake.remote() {
+                    Some(r) => ListingTableUrl::parse(format!("{}/{rel}/", r.url()))?,
+                    None => ListingTableUrl::parse(dir_path(&self.lake.partition_dir(table, d))?)?,
+                }
+            }
+            None => url.clone(),
+        };
+        let schema = opts.infer_schema(&self.ctx.state(), &sample).await?;
         let config = ListingTableConfig::new(url).with_listing_options(opts).with_schema(schema);
         Ok(Arc::new(ListingTable::try_new(config)?))
     }
@@ -230,8 +255,8 @@ impl Engine {
         if now == self.fingerprint {
             return Ok(false);
         }
+        let m = self.lake.load_manifest()?;
         if let Some(cf) = &self.committed {
-            let m = self.lake.load_manifest()?;
             let remote = self.lake.remote().expect("committed files imply a remote lake");
             cf.set_visible(
                 m.tables
@@ -256,6 +281,7 @@ impl Engine {
             self.broken.iter().map(|(t, _)| t.clone()).collect();
         let mut tables = vec![];
         let mut broken = vec![];
+        let mut todo = vec![];
         for (t, meta) in &now.tables {
             let unchanged = old.tables.get(t) == Some(meta);
             let retry_broken = was_broken.contains(t) && manifest_changed;
@@ -267,20 +293,35 @@ impl Engine {
                 }
                 continue;
             }
+            todo.push(t.clone());
+        }
+        // Build the changed tables' providers concurrently (each lists and
+        // reads a little from storage), then swap them in.
+        let latest = |t: &str| {
+            m.tables
+                .get(t)
+                .and_then(|days| days.iter().rev().find(|(_, e)| e.rows > 0).map(|(d, _)| *d))
+        };
+        let metas = self.lake.load_table_metas(&todo);
+        let built = futures::future::join_all(
+            todo.iter().zip(metas).map(|(t, meta)| self.provider(t, meta, latest(t))),
+        )
+        .await;
+        for (t, p) in todo.into_iter().zip(built) {
             // Each table independently: one bad table (e.g. conflicting file
             // schemas) must not make every other table unqueryable.
-            match self.provider(t).await {
+            match p {
                 Ok(p) => {
                     let _ = self.ctx.deregister_table(t.as_str());
                     self.ctx
                         .register_table(t.as_str(), p)
                         .with_context(|| format!("registering table {t}"))?;
-                    tables.push(t.clone());
+                    tables.push(t);
                 }
                 Err(e) => {
                     tracing::warn!("table {t} unavailable: {e:#}");
                     let _ = self.ctx.deregister_table(t.as_str());
-                    broken.push((t.clone(), format!("{e:#}")));
+                    broken.push((t, format!("{e:#}")));
                 }
             }
         }

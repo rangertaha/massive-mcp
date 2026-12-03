@@ -207,3 +207,58 @@ async fn push_copies_a_local_lake() {
     // later syncs into the bucket see the pushed days as present
     assert_eq!(sync(&src, &remote, false).await.files_ok, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_single_file_manifest_is_split_per_table() {
+    // a bucket written before the manifest was sharded
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let src = source(&[2, 3], 10.0).await;
+    let (_a, lake) = machine(&bucket);
+    sync(&src, &lake, false).await;
+    let m = lake.load_manifest().unwrap();
+    let remote = lake.remote().unwrap();
+    remote.put_json("state/manifest.json", &m).unwrap();
+    for o in remote.list("state/manifest").unwrap() {
+        bucket.delete(&o.location).await.unwrap();
+    }
+    // a fresh handle (new process) migrates on first use
+    let (_b, fresh) = machine(&bucket);
+    let back = fresh.load_manifest().unwrap();
+    assert_eq!(back.coverage("stocks_day").files, 2);
+    assert!(remote.get_json::<serde_json::Value>("state/manifest.json").unwrap().is_none());
+    assert_eq!(remote.list("state/manifest").unwrap().len(), 1);
+    let engine = Engine::open(fresh.clone(), 0, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(count(&engine).await, (4, 10.0));
+    // and keeps committing into the table file
+    assert_eq!(sync(&src, &fresh, true).await.files_ok, 2);
+    assert_eq!(fresh.load_manifest().unwrap().garbage.len(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn export_from_the_bucket_to_a_folder() {
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let src = source(&[2, 3, 6], 10.0).await;
+    let (_a, lake) = machine(&bucket);
+    sync(&src, &lake, false).await;
+    let out = tempfile::tempdir().unwrap();
+    let req = massive_core::export::ExportRequest {
+        dir: out.path().into(),
+        tables: vec![],
+        from: Some(d(3)),
+        to: None,
+    };
+    let (l2, r2) = (lake.clone(), req.clone());
+    let r = tokio::task::spawn_blocking(move || {
+        let p = massive_core::export::plan(&l2, &r2)?;
+        let no = std::sync::atomic::AtomicBool::new(false);
+        massive_core::export::export(&l2, &r2, &p, 4, &|_| {}, &no)
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!((r.days, r.failed), (2, 0), "{:?}", r.errors);
+    // the folder is a lake of its own
+    let local = Lake::new(out.path());
+    let engine = Engine::open(local, 0, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(count(&engine).await, (4, 10.0));
+}

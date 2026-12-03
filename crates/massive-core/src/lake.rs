@@ -7,12 +7,15 @@
 //! <data_dir>/exports/    (spilled query results)
 //! ```
 //!
-//! With `storage.url` set, `lake/` and `state/manifest.json` live in a bucket
-//! instead (same layout below the URL) and the data dir keeps only `tmp/`,
+//! With `storage.url` set, `lake/` and the manifest live in a bucket instead
+//! (same table layout below the URL; the manifest is one file per table,
+//! `state/manifest/<table>.json`) and the data dir keeps only `tmp/`,
 //! `exports/` and local caches. See [`crate::remote`] for how writes commit.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use chrono::{DateTime, Datelike, NaiveDate, Utc};
@@ -26,13 +29,58 @@ pub struct Lake {
     root: PathBuf,
     /// Where tables and the manifest live when not under `root`.
     remote: Option<Remote>,
+    /// Remote: the pre-sharding single-file manifest has been checked for
+    /// (and migrated) by this lake handle.
+    migrated: Arc<AtomicBool>,
 }
 
-const MANIFEST_REL: &str = "state/manifest.json";
+/// Remote lakes keep one manifest file per table, so a commit rewrites only
+/// its own table's file (small) and only same-table writers contend.
+const SHARD_DIR: &str = "state/manifest";
+/// Pre-sharding remote manifest; migrated into shards on first use.
+const LEGACY_MANIFEST_REL: &str = "state/manifest.json";
+
+fn shard_rel(table: &str) -> String {
+    format!("{SHARD_DIR}/{table}.json")
+}
+
+/// One table's part of a remote manifest.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+struct TableShard {
+    #[serde(default)]
+    days: BTreeMap<NaiveDate, ManifestEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    garbage: Vec<Garbage>,
+}
+
+/// The table a garbage path (`lake/<table>/...`) belongs to.
+fn garbage_table(path: &str) -> String {
+    path.split('/').nth(1).unwrap_or_default().to_string()
+}
+
+fn split_manifest(m: Manifest) -> BTreeMap<String, TableShard> {
+    let mut out: BTreeMap<String, TableShard> =
+        m.tables.into_iter().map(|(t, days)| (t, TableShard { days, garbage: vec![] })).collect();
+    for g in m.garbage {
+        out.entry(garbage_table(&g.path)).or_default().garbage.push(g);
+    }
+    out
+}
+
+fn join_shards<'a>(shards: impl IntoIterator<Item = (&'a String, &'a TableShard)>) -> Manifest {
+    let mut m = Manifest::default();
+    for (t, s) in shards {
+        if !s.days.is_empty() {
+            m.tables.insert(t.clone(), s.days.clone());
+        }
+        m.garbage.extend(s.garbage.iter().cloned());
+    }
+    m
+}
 
 impl Lake {
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
-        Self { root: data_dir.into(), remote: None }
+        Self { root: data_dir.into(), remote: None, migrated: Default::default() }
     }
 
     /// The lake `cfg` describes, with `data_dir` as its local working dir
@@ -171,23 +219,142 @@ impl Lake {
         }
         entry.files = names;
         let now = Utc::now();
-        let committed = self.update_manifest(|m| {
-            if let Some(prev) = m.get(table, date) {
+        // only this table's manifest file is rewritten
+        let committed = self.update_shard(remote, table, |s| {
+            if let Some(prev) = s.days.get(&date) {
                 let replaced: Vec<Garbage> = prev
                     .files
                     .iter()
                     .filter(|f| !entry.files.contains(f))
                     .map(|f| Garbage { path: format!("{dir}/{f}"), since: now })
                     .collect();
-                m.garbage.extend(replaced);
+                s.garbage.extend(replaced);
             }
-            m.insert(table, date, entry.clone());
+            s.days.insert(date, entry.clone());
         });
         if let Err(e) = committed {
             remote.delete(uploaded);
             return Err(e);
         }
         Ok(entry)
+    }
+
+    /// Add part files (a directory of `*.parquet` in `staging`) to a day,
+    /// for live ingestion. Only days without a complete source are appended
+    /// to: if the day is already backed by a flat file (its entry's key does
+    /// not start with `key_prefix`), nothing is written and `Ok(false)` is
+    /// returned. A later flat-file sync replaces the live parts as usual.
+    pub fn append_day(
+        &self,
+        staging: &Path,
+        table: &str,
+        date: NaiveDate,
+        rows: u64,
+        key_prefix: &str,
+    ) -> Result<bool> {
+        let mut parts: Vec<(PathBuf, u64)> = std::fs::read_dir(staging)
+            .with_context(|| format!("reading {}", staging.display()))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "parquet"))
+            .map(|p| {
+                let n = std::fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                (p, n)
+            })
+            .collect();
+        parts.sort();
+        if parts.is_empty() {
+            return Ok(true);
+        }
+        let bytes: u64 = parts.iter().map(|(_, n)| n).sum();
+        let live = |e: Option<&ManifestEntry>| e.is_none_or(|e| e.key.starts_with(key_prefix));
+        if !live(self.load_manifest()?.get(table, date)) {
+            return Ok(false);
+        }
+        let run = crate::remote::run_id();
+        let names: Vec<String> = parts
+            .iter()
+            .map(|(p, _)| format!("{run}-{}", p.file_name().unwrap_or_default().to_string_lossy()))
+            .collect();
+        let now = Utc::now();
+        let accepted = std::cell::Cell::new(true);
+        let add = |e: Option<&mut ManifestEntry>| -> Option<ManifestEntry> {
+            match e {
+                None => Some(ManifestEntry {
+                    key: format!("{key_prefix}{table}/{date}"),
+                    etag: None,
+                    remote_size: 0,
+                    rows,
+                    parquet_bytes: bytes,
+                    converted_at: now,
+                    files: names.clone(),
+                }),
+                Some(e) if !e.key.starts_with(key_prefix) => {
+                    accepted.set(false);
+                    None
+                }
+                // a retried write that had landed: already added
+                Some(e) if e.files.contains(&names[0]) => None,
+                Some(e) => {
+                    e.files.extend(names.iter().cloned());
+                    e.rows += rows;
+                    e.parquet_bytes += bytes;
+                    e.converted_at = now;
+                    None
+                }
+            }
+        };
+        match &self.remote {
+            Some(remote) => {
+                let dir = Self::partition_rel(table, date);
+                let mut uploaded = vec![];
+                for ((p, _), name) in parts.iter().zip(&names) {
+                    let rel = format!("{dir}/{name}");
+                    if let Err(e) = remote.upload(p, &rel) {
+                        remote.delete(uploaded);
+                        return Err(e);
+                    }
+                    uploaded.push(remote.path(&rel));
+                }
+                let r = self.update_shard(remote, table, |s| {
+                    accepted.set(true);
+                    if let Some(new) = add(s.days.get_mut(&date)) {
+                        s.days.insert(date, new);
+                    }
+                });
+                if r.is_err() || !accepted.get() {
+                    remote.delete(uploaded);
+                }
+                r?;
+            }
+            None => {
+                let dir = self.partition_dir(table, date);
+                std::fs::create_dir_all(&dir)?;
+                for ((p, _), name) in parts.iter().zip(&names) {
+                    std::fs::rename(p, dir.join(name)).with_context(|| {
+                        format!("moving {} into {}", p.display(), dir.display())
+                    })?;
+                }
+                self.update_manifest(|m| {
+                    accepted.set(true);
+                    let entry = m.tables.get_mut(table).and_then(|d| d.get_mut(&date));
+                    if let Some(new) = add(entry) {
+                        m.insert(table, date, new);
+                    }
+                    // local entries list no files: the directory is the truth
+                    if let Some(e) = m.tables.get_mut(table).and_then(|d| d.get_mut(&date)) {
+                        e.files.clear();
+                    }
+                })?;
+                if !accepted.get() {
+                    // a flat file was installed meanwhile: take ours back out
+                    for name in &names {
+                        let _ = std::fs::remove_file(dir.join(name));
+                    }
+                }
+            }
+        }
+        Ok(accepted.get())
     }
 
     /// Remote lakes: delete garbage older than [`GC_GRACE`] and, in `tables`
@@ -346,6 +513,22 @@ impl Lake {
         }
     }
 
+    /// [`Lake::load_table_meta`] for several tables (remote: fetched in parallel).
+    pub fn load_table_metas(&self, tables: &[String]) -> Vec<Option<TableMeta>> {
+        match &self.remote {
+            Some(r) => r
+                .get_json_many::<TableMeta>(
+                    tables.iter().map(|t| Self::table_meta_rel(t)).collect(),
+                )
+                .map(|v| v.into_iter().map(|x| x.map(|(m, _)| m)).collect())
+                .unwrap_or_else(|e| {
+                    tracing::warn!("reading table metadata: {e:#}");
+                    vec![None; tables.len()]
+                }),
+            None => tables.iter().map(|t| self.load_table_meta(t)).collect(),
+        }
+    }
+
     pub fn save_table_meta(&self, table: &str, meta: &TableMeta) -> Result<()> {
         if let Some(r) = &self.remote {
             return r.put_json(&Self::table_meta_rel(table), meta);
@@ -387,12 +570,33 @@ impl Lake {
     /// once. Blocking: call from a blocking context.
     pub fn update_manifest(&self, mut f: impl FnMut(&mut Manifest)) -> Result<()> {
         if let Some(r) = &self.remote {
-            r.update_json::<Manifest, _>(MANIFEST_REL, |cur| {
-                let mut m = cur.cloned().unwrap_or_default();
+            // Apply `f` to the whole manifest, then write back each table
+            // file it changed, each conditionally. A conflict re-reads and
+            // re-applies `f` (callers keep it idempotent).
+            for attempt in 0..crate::remote::CAS_ATTEMPTS {
+                let shards = self.shards(r)?;
+                let mut m = join_shards(shards.iter().map(|(t, (s, _))| (t, s)));
                 f(&mut m);
-                Ok(Some(m))
-            })?;
-            return Ok(());
+                let mut new = split_manifest(m);
+                let tables: BTreeSet<String> = shards.keys().chain(new.keys()).cloned().collect();
+                let mut conflict = false;
+                for t in tables {
+                    let nv = new.remove(&t).unwrap_or_default();
+                    let old = shards.get(&t);
+                    if old.map_or(nv == TableShard::default(), |(o, _)| *o == nv) {
+                        continue;
+                    }
+                    if !r.put_json_cas(&shard_rel(&t), &nv, old.map(|(_, v)| v.clone()))? {
+                        conflict = true;
+                        break;
+                    }
+                }
+                if !conflict {
+                    return Ok(());
+                }
+                crate::remote::conflict_backoff(attempt);
+            }
+            anyhow::bail!("updating the manifest in {}: too many conflicts", r.url());
         }
         let _lock = FileLock::acquire(&self.manifest_lock_path())?;
         let mut m = self.load_manifest()?;
@@ -404,10 +608,24 @@ impl Lake {
     /// request or a file stat).
     pub fn manifest_stamp(&self) -> Option<String> {
         match &self.remote {
-            Some(r) => r.etag(MANIFEST_REL).unwrap_or_else(|e| {
-                tracing::warn!("checking {}: {e:#}", r.url());
-                None
-            }),
+            // one LIST of the table files; any commit changes some ETag
+            Some(r) => match self.migrate_legacy(r).and_then(|()| r.list(SHARD_DIR)) {
+                Ok(objs) => {
+                    use std::hash::{Hash, Hasher};
+                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                    let mut keys: Vec<_> = objs
+                        .iter()
+                        .map(|o| (o.location.to_string(), o.e_tag.clone(), o.size))
+                        .collect();
+                    keys.sort();
+                    keys.hash(&mut h);
+                    Some(format!("{:x}", h.finish()))
+                }
+                Err(e) => {
+                    tracing::warn!("checking {}: {e:#}", r.url());
+                    None
+                }
+            },
             None => std::fs::metadata(self.manifest_path())
                 .and_then(|m| m.modified())
                 .ok()
@@ -417,7 +635,8 @@ impl Lake {
 
     pub fn load_manifest(&self) -> Result<Manifest> {
         if let Some(r) = &self.remote {
-            return Ok(r.get_json(MANIFEST_REL)?.map(|(m, _)| m).unwrap_or_default());
+            let shards = self.shards(r)?;
+            return Ok(join_shards(shards.iter().map(|(t, (s, _))| (t, s))));
         }
         let p = self.manifest_path();
         if !p.exists() {
@@ -436,10 +655,80 @@ impl Lake {
 
     pub fn save_manifest(&self, m: &Manifest) -> Result<()> {
         if let Some(r) = &self.remote {
-            return r.put_json(MANIFEST_REL, m);
+            for (t, s) in split_manifest(m.clone()) {
+                r.put_json(&shard_rel(&t), &s)?;
+            }
+            return Ok(());
         }
         let p = self.manifest_path();
         write_atomic(&p, serde_json::to_vec_pretty(m)?.as_slice())
+    }
+}
+
+impl Lake {
+    /// Every table file of a remote manifest, with its version.
+    fn shards(
+        &self,
+        r: &Remote,
+    ) -> Result<BTreeMap<String, (TableShard, object_store::UpdateVersion)>> {
+        self.migrate_legacy(r)?;
+        let tables: Vec<String> = r
+            .list(SHARD_DIR)?
+            .iter()
+            .filter_map(|o| o.location.filename()?.strip_suffix(".json").map(String::from))
+            .collect();
+        let got = r.get_json_many::<TableShard>(tables.iter().map(|t| shard_rel(t)).collect())?;
+        Ok(tables.into_iter().zip(got).filter_map(|(t, s)| Some((t, s?))).collect())
+    }
+
+    /// Read-modify-write one table's manifest file (compare-and-swap).
+    fn update_shard(
+        &self,
+        r: &Remote,
+        table: &str,
+        mut f: impl FnMut(&mut TableShard),
+    ) -> Result<()> {
+        self.migrate_legacy(r)?;
+        r.update_json::<TableShard, _>(&shard_rel(table), |cur| {
+            let mut s = cur.cloned().unwrap_or_default();
+            f(&mut s);
+            Ok((cur != Some(&s)).then_some(s))
+        })?;
+        Ok(())
+    }
+
+    /// Split a pre-sharding `state/manifest.json` into table files (merging
+    /// with any that exist: those are newer), then delete it. Checked once
+    /// per lake handle.
+    fn migrate_legacy(&self, r: &Remote) -> Result<()> {
+        if self.migrated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        if let Some((legacy, _)) = r.get_json::<Manifest>(LEGACY_MANIFEST_REL)? {
+            tracing::info!("splitting {}/{LEGACY_MANIFEST_REL} into per-table files", r.url());
+            for (t, old) in split_manifest(legacy) {
+                r.update_json::<TableShard, _>(&shard_rel(&t), |cur| {
+                    let mut s = cur.cloned().unwrap_or_default();
+                    for (d, e) in &old.days {
+                        s.days.entry(*d).or_insert_with(|| e.clone());
+                    }
+                    for g in &old.garbage {
+                        if !s.garbage.contains(g) {
+                            s.garbage.push(g.clone());
+                        }
+                    }
+                    Ok((cur != Some(&s)).then_some(s))
+                })?;
+            }
+            let (failed, err) = r.delete(vec![r.path(LEGACY_MANIFEST_REL)]);
+            anyhow::ensure!(
+                failed == 0,
+                "deleting the migrated {LEGACY_MANIFEST_REL}: {}",
+                err.unwrap_or_default()
+            );
+        }
+        self.migrated.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -539,6 +828,27 @@ impl FileLock {
             .with_context(|| format!("opening lock {}", path.display()))?;
         file.lock().with_context(|| format!("locking {}", path.display()))?;
         Ok(Self { _file: file })
+    }
+
+    /// Like [`FileLock::acquire`], but `None` instead of waiting if another
+    /// process (or handle) holds it.
+    pub fn try_acquire(path: &Path) -> Result<Option<Self>> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("opening lock {}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(Self { _file: file })),
+            Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => {
+                Err(e).with_context(|| format!("locking {}", path.display()))
+            }
+        }
     }
 }
 

@@ -15,6 +15,9 @@ use crate::types::{compact_result, specs_to_calls, table_summary, Column, Indica
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct TableSummary {
     pub name: String,
+    /// Upstream source: a flat-files prefix (e.g. `us_stocks_sip/day_aggs_v1`)
+    /// or `rest/v2/reference/news` for news from the REST API.
+    pub source: Option<String>,
     pub columns: Vec<Column>,
     pub files: usize,
     pub rows: u64,
@@ -32,11 +35,22 @@ pub struct UnavailableTable {
 
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListDatasetsOutput {
+    /// Where the lake lives.
+    pub storage: StorageInfo,
     pub tables: Vec<TableSummary>,
     /// Tables present on disk that could not be loaded (other tables still work).
     pub unavailable: Vec<UnavailableTable>,
     /// Hint when the lake is empty.
     pub hint: Option<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct StorageInfo {
+    /// `local` (a directory) or `cloud` (a bucket shared by every machine
+    /// configured with it; new days appear as other machines sync them).
+    pub kind: String,
+    /// Directory path or bucket URL (e.g. `gs://bucket/prefix`).
+    pub location: String,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -121,10 +135,11 @@ pub struct GetBarsOutput {
 impl MassiveServer {
     #[tool(
         annotations(title = "List local tables", read_only_hint = true, open_world_hint = false),
-        description = "List local tables with columns, row/file counts, size and date coverage."
+        description = "List the lake's tables with columns, row/file counts, size, date coverage and \
+        upstream source, and where the lake lives (local directory or cloud bucket). Start here."
     )]
     async fn list_datasets(&self) -> Result<Json<ListDatasetsOutput>, String> {
-        let engine = self.engine().await;
+        let engine = self.engine().await?;
         let tables = engine.tables().await.map_err(|e| format!("{e:#}"))?;
         let unavailable: Vec<UnavailableTable> = engine
             .broken_tables()
@@ -134,9 +149,27 @@ impl MassiveServer {
         let hint = tables.is_empty().then(|| {
             "No local data yet. Use list_remote_datasets, then sync_plan / sync_start.".to_string()
         });
+        let lake = engine.lake().clone();
+        let storage = StorageInfo {
+            kind: if lake.is_remote() { "cloud" } else { "local" }.into(),
+            location: lake.location(),
+        };
+        let sources: std::collections::HashMap<String, String> = {
+            let (l2, names): (_, Vec<String>) =
+                (lake.clone(), tables.iter().map(|t| t.name.clone()).collect());
+            tokio::task::spawn_blocking(move || {
+                names
+                    .into_iter()
+                    .filter_map(|n| Some((n.clone(), l2.load_table_meta(&n)?.prefix)))
+                    .collect()
+            })
+            .await
+            .unwrap_or_default()
+        };
         let tables = tables
             .into_iter()
             .map(|t| TableSummary {
+                source: sources.get(&t.name).cloned(),
                 columns: t
                     .columns
                     .into_iter()
@@ -150,7 +183,7 @@ impl MassiveServer {
                 name: t.name,
             })
             .collect();
-        Ok(Json(ListDatasetsOutput { tables, unavailable, hint }))
+        Ok(Json(ListDatasetsOutput { storage, tables, unavailable, hint }))
     }
 
     #[tool(
@@ -163,7 +196,7 @@ impl MassiveServer {
         &self,
         Parameters(a): Parameters<DescribeTableArgs>,
     ) -> Result<CallToolResult, String> {
-        let engine = self.engine().await;
+        let engine = self.engine().await?;
         if !engine.table_names().contains(&a.table) {
             return Err(format!(
                 "unknown table `{}`; available: {}",
@@ -197,7 +230,7 @@ impl MassiveServer {
         output_schema = schema_for_output::<QueryOutput>()
     )]
     async fn query(&self, Parameters(a): Parameters<QueryArgs>) -> Result<CallToolResult, String> {
-        let engine = self.engine().await;
+        let engine = self.engine().await?;
         if let Some(name) = a.export.as_deref() {
             let file = std::path::Path::new(name)
                 .file_name()
@@ -241,7 +274,7 @@ impl MassiveServer {
         &self,
         Parameters(a): Parameters<GetBarsArgs>,
     ) -> Result<CallToolResult, String> {
-        let engine = self.engine().await;
+        let engine = self.engine().await?;
         let mut q = BarsQuery::new(&a.table);
         q.tickers = a.tickers;
         q.from = a.from.as_deref().map(|s| parse_date("from", s)).transpose()?;

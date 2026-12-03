@@ -37,8 +37,9 @@ fn gib(bytes: u64) -> f64 {
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SyncArgs {
-    /// Dataset: table name (`stocks_day`, `stocks_minute`, `options_day`, ...) or raw S3
-    /// prefix from list_remote_datasets (e.g. `us_futures_cme/minute_aggs_v1`).
+    /// Dataset: table name (`stocks_day`, `stocks_minute`, `options_day`, ..., or `news`
+    /// for news articles from the REST API) or raw S3 prefix from list_remote_datasets
+    /// (e.g. `us_futures_cme/minute_aggs_v1`).
     pub dataset: String,
     /// Start date YYYY-MM-DD (inclusive).
     pub from: String,
@@ -86,6 +87,7 @@ pub enum AssetClass {
     Futures,
     Crypto,
     Forex,
+    News,
     Other,
 }
 
@@ -132,6 +134,16 @@ pub struct RemoteDataset {
     pub market: Market,
     /// Whether this table already exists locally.
     pub local: bool,
+    /// `flat_files` (daily files, size known in advance) or `rest_api`
+    /// (fetched page by page, e.g. news).
+    pub source: Source,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, JsonSchema, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    FlatFiles,
+    RestApi,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
@@ -251,7 +263,7 @@ impl MassiveServer {
         from: Option<NaiveDate>,
         to: Option<NaiveDate>,
     ) -> Result<Vec<(Dataset, SyncPlan)>, String> {
-        let lake = self.engine.read().await.lake().clone();
+        let lake = self.engine().await?.lake().clone();
         let local = local_datasets(&lake).map_err(e)?;
         let targets: Vec<(Dataset, Option<NaiveDate>)> = if datasets.is_empty() {
             local
@@ -367,13 +379,13 @@ impl MassiveServer {
 impl MassiveServer {
     #[tool(
         annotations(title = "List remote datasets", read_only_hint = true, open_world_hint = true),
-        description = "List datasets available in the Massive flat-files bucket and whether each exists locally. \
+        description = "List datasets available to download (Massive flat files, plus `news` from the REST API) and whether each exists locally. \
         Stocks, options, indices and futures are US markets only; crypto and forex are global. There is no \
         non-US exchange data: use US-listed ADRs/ETFs as proxies for other markets."
     )]
     async fn list_remote_datasets(&self) -> Result<Json<RemoteDatasetsOutput>, String> {
         let syncer = Syncer::new(&self.cfg).map_err(e)?;
-        let local = self.engine.read().await.lake().tables();
+        let local = self.engine().await?.lake().tables();
         let known = catalog::known();
         let datasets = syncer
             .flat_files()
@@ -388,8 +400,23 @@ impl MassiveServer {
                     .map(|d| d.table.clone())
                     .unwrap_or_else(|| catalog::table_for_prefix(&prefix));
                 let (asset_class, market) = classify(&prefix);
-                RemoteDataset { local: local.contains(&table), asset_class, market, prefix, table }
+                RemoteDataset {
+                    local: local.contains(&table),
+                    asset_class,
+                    market,
+                    prefix,
+                    table,
+                    source: Source::FlatFiles,
+                }
             })
+            .chain(std::iter::once(RemoteDataset {
+                local: local.iter().any(|t| t == "news"),
+                asset_class: AssetClass::News,
+                market: Market::Us,
+                prefix: massive_core::news::PREFIX.into(),
+                table: "news".into(),
+                source: Source::RestApi,
+            }))
             .collect();
         Ok(Json(RemoteDatasetsOutput { datasets, coverage: COVERAGE.to_string() }))
     }
