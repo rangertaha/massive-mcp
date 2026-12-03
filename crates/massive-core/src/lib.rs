@@ -7,9 +7,12 @@
 //! - [`flatfiles`] S3 listing / download
 //! - [`convert`]   csv.gz -> sorted zstd Parquet
 //! - [`lake`]      on-disk layout + manifest
+//! - [`live`]      WebSocket feeds ingested into the lake (`massive live`)
+//! - [`news`]      news articles from the REST API, as the `news` table
 //! - [`remote`]    the lake in cloud object storage (S3, GCS, Azure)
 //! - [`backup`]    incremental mirror to/from external drives
 //! - [`sync`]      plan/run with bounded concurrency and progress events
+//! - [`export`]    copy tables / date ranges to a directory (e.g. external drive)
 //! - [`engine`]    DataFusion session, read-only SQL, exports
 
 pub mod access;
@@ -21,9 +24,12 @@ pub mod config;
 pub mod convert;
 pub mod doctor;
 pub mod engine;
+pub mod export;
 pub mod flatfiles;
 pub mod format;
 pub mod lake;
+pub mod live;
+pub mod news;
 pub mod prune;
 pub mod remote;
 pub mod screens;

@@ -8,7 +8,7 @@
 //! ```text
 //! <url>/lake/<table>/_table.json                                   compare-and-swap
 //! <url>/lake/<table>/year=YYYY/month=MM/date=D/<run>-part-NNNNN.parquet  immutable
-//! <url>/state/manifest.json                                        compare-and-swap
+//! <url>/state/manifest/<table>.json                                compare-and-swap
 //! ```
 //!
 //! - **Write**: a sync uploads a day's part files under names no other writer
@@ -58,7 +58,7 @@ pub const GC_GRACE: Duration = Duration::from_secs(3600);
 pub const ORPHAN_AGE: Duration = Duration::from_secs(24 * 3600);
 /// Conditional-update attempts before giving up (each conflict means another
 /// writer committed; contention is per commit, not per day).
-const CAS_ATTEMPTS: u32 = 200;
+pub const CAS_ATTEMPTS: u32 = 200;
 /// Retries of network failures within one read-modify-write.
 const TRANSIENT_RETRIES: u32 = 6;
 
@@ -200,29 +200,46 @@ impl Remote {
     }
 
     /// Read a JSON object and its version; `None` if it doesn't exist.
+    /// Network failures are retried; a value that doesn't parse is an error.
     pub fn get_json<T: DeserializeOwned + Send + 'static>(
         &self,
         rel: &str,
     ) -> Result<Option<(T, UpdateVersion)>> {
-        let (store, path) = (self.store.clone(), self.path(rel));
-        let shown = format!("{}/{rel}", self.url());
-        self.block(async move {
-            let r = match store.get_opts(&path, GetOptions::default()).await {
-                Ok(r) => r,
-                Err(object_store::Error::NotFound { .. }) => return Ok(None),
-                Err(e) => return Err(anyhow!(e).context(format!("reading {shown}"))),
-            };
-            let version =
-                UpdateVersion { e_tag: r.meta.e_tag.clone(), version: r.meta.version.clone() };
-            let bytes = r.bytes().await.with_context(|| format!("reading {shown}"))?;
-            let v = serde_json::from_slice(&bytes).with_context(|| format!("parsing {shown}"))?;
-            Ok(Some((v, version)))
-        })
+        Ok(self.get_json_many(vec![rel.to_string()])?.pop().flatten())
+    }
+
+    /// [`Remote::get_json`] for several objects at once (fetched in parallel).
+    pub fn get_json_many<T: DeserializeOwned + Send + 'static>(
+        &self,
+        rels: Vec<String>,
+    ) -> Result<Vec<Option<(T, UpdateVersion)>>> {
+        let mut tries = 0u32;
+        loop {
+            let (store, url) = (self.store.clone(), self.url());
+            let paths: Vec<(ObjPath, String)> =
+                rels.iter().map(|r| (self.path(r), format!("{url}/{r}"))).collect();
+            let r = self.block(async move {
+                let gets = paths.into_iter().map(|(path, shown)| {
+                    let store = store.clone();
+                    async move { read_json::<T>(&store, &path, &shown).await }
+                });
+                futures::stream::iter(gets).buffered(16).collect::<Vec<_>>().await
+            });
+            match r.into_iter().collect::<Result<Vec<_>>>() {
+                Ok(v) => return Ok(v),
+                Err(e) if tries < TRANSIENT_RETRIES && !is_parse_error(&e) => {
+                    tries += 1;
+                    tracing::warn!("{e:#}; retrying");
+                    std::thread::sleep(Duration::from_secs(2u64.pow(tries)));
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// Overwrite a JSON object unconditionally.
     pub fn put_json<T: Serialize>(&self, rel: &str, v: &T) -> Result<()> {
-        let body = serde_json::to_vec_pretty(v)?;
+        let body = serde_json::to_vec(v)?;
         let (store, path) = (self.store.clone(), self.path(rel));
         let shown = format!("{}/{rel}", self.url());
         self.block(async move {
@@ -234,52 +251,32 @@ impl Remote {
         Ok(())
     }
 
-    /// Read-modify-write a JSON object atomically: `f` gets the current value
-    /// (`None` if absent) and returns the new one, or `None` to leave it
-    /// unchanged. Retried on conflicts, so `f` must be repeatable. Returns the
-    /// value as stored afterwards.
-    pub fn update_json<T, F>(&self, rel: &str, mut f: F) -> Result<Option<T>>
-    where
-        T: Serialize + DeserializeOwned + Clone + Send + 'static,
-        F: FnMut(Option<&T>) -> Result<Option<T>>,
-    {
+    /// Write a JSON object only if it is still at version `prev` (`None`:
+    /// only if it doesn't exist). `Ok(false)` if another writer got there
+    /// first. Network failures are retried; a retried write that had in fact
+    /// landed reports a conflict, which callers resolve by re-reading.
+    pub fn put_json_cas<T: Serialize>(
+        &self,
+        rel: &str,
+        v: &T,
+        prev: Option<UpdateVersion>,
+    ) -> Result<bool> {
         let shown = format!("{}/{rel}", self.url());
-        // Transient failures (timeouts, dropped connections) are retried too:
-        // the client can't retry a conditional write itself, since it may have
-        // gone through. Retrying re-reads and re-applies `f`, which callers
-        // keep idempotent, so a write that did land is simply seen as done.
-        let mut transient = 0u32;
-        for attempt in 0..CAS_ATTEMPTS {
-            let current = match self.get_json::<T>(rel) {
-                Ok(c) => c,
-                Err(e) if transient < TRANSIENT_RETRIES && !is_parse_error(&e) => {
-                    transient += 1;
-                    tracing::warn!("{e:#}; retrying");
-                    std::thread::sleep(Duration::from_secs(2u64.pow(transient)));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let Some(new) = f(current.as_ref().map(|(v, _)| v))? else {
-                return Ok(current.map(|(v, _)| v));
-            };
-            let mode = match &current {
-                Some((_, version)) => PutMode::Update(version.clone()),
+        let body = Bytes::from(serde_json::to_vec(v)?);
+        let mut tries = 0u32;
+        loop {
+            let mode = match &prev {
+                Some(version) => PutMode::Update(version.clone()),
                 None => PutMode::Create,
             };
-            let body = serde_json::to_vec_pretty(&new)?;
-            let (store, path) = (self.store.clone(), self.path(rel));
+            let (store, path, body) = (self.store.clone(), self.path(rel), body.clone());
             let r = self.block(async move {
                 store.put_opts(&path, PutPayload::from(body), PutOptions::from(mode)).await
             });
             match r {
-                Ok(_) => return Ok(Some(new)),
+                Ok(_) => return Ok(true),
                 Err(object_store::Error::Precondition { .. })
-                | Err(object_store::Error::AlreadyExists { .. }) => {
-                    // another writer won; back off a little (jittered) and retry
-                    let ms = 5 + (attempt as u64).min(20) * 10 + jitter() % 50;
-                    std::thread::sleep(Duration::from_millis(ms));
-                }
+                | Err(object_store::Error::AlreadyExists { .. }) => return Ok(false),
                 Err(e @ object_store::Error::NotImplemented { .. })
                 | Err(e @ object_store::Error::NotSupported { .. }) => {
                     return Err(anyhow!(e)).with_context(|| {
@@ -289,15 +286,40 @@ impl Remote {
                         )
                     });
                 }
-                Err(e) if transient < TRANSIENT_RETRIES => {
-                    transient += 1;
+                Err(e) if tries < TRANSIENT_RETRIES => {
+                    tries += 1;
                     tracing::warn!("writing {shown}: {e}; retrying");
-                    std::thread::sleep(Duration::from_secs(2u64.pow(transient)));
+                    std::thread::sleep(Duration::from_secs(2u64.pow(tries)));
                 }
                 Err(e) => return Err(anyhow!(e)).with_context(|| format!("writing {shown}")),
             }
         }
-        bail!("writing {shown}: gave up after {CAS_ATTEMPTS} conflicting concurrent updates")
+    }
+
+    /// Read-modify-write a JSON object atomically: `f` gets the current value
+    /// (`None` if absent) and returns the new one, or `None` to leave it
+    /// unchanged. Retried on conflicts, so `f` must be repeatable (and, since
+    /// a timed-out write may have landed, idempotent). Returns the value as
+    /// stored afterwards.
+    pub fn update_json<T, F>(&self, rel: &str, mut f: F) -> Result<Option<T>>
+    where
+        T: Serialize + DeserializeOwned + Clone + Send + 'static,
+        F: FnMut(Option<&T>) -> Result<Option<T>>,
+    {
+        for attempt in 0..CAS_ATTEMPTS {
+            let current = self.get_json::<T>(rel)?;
+            let Some(new) = f(current.as_ref().map(|(v, _)| v))? else {
+                return Ok(current.map(|(v, _)| v));
+            };
+            if self.put_json_cas(rel, &new, current.map(|(_, v)| v))? {
+                return Ok(Some(new));
+            }
+            conflict_backoff(attempt);
+        }
+        bail!(
+            "writing {}/{rel}: gave up after {CAS_ATTEMPTS} conflicting concurrent updates",
+            self.url()
+        )
     }
 
     /// ETag of an object (cheap change detection); `None` if absent.
@@ -338,6 +360,37 @@ impl Remote {
                 }
             }
         })
+    }
+
+    /// Download an object to a local file (streamed; retried on failure).
+    pub fn download(&self, rel: &str, local: &Path) -> Result<u64> {
+        let shown = format!("{}/{rel}", self.url());
+        let mut tries = 0u32;
+        loop {
+            let (store, path, local2) = (self.store.clone(), self.path(rel), local.to_path_buf());
+            let r = self.block(async move {
+                use tokio::io::AsyncWriteExt;
+                let mut out = tokio::fs::File::create(&local2).await?;
+                let mut s = store.get(&path).await?.into_stream();
+                let mut n = 0u64;
+                while let Some(chunk) = s.next().await {
+                    let chunk = chunk?;
+                    n += chunk.len() as u64;
+                    out.write_all(&chunk).await?;
+                }
+                out.flush().await?;
+                Ok::<_, anyhow::Error>(n)
+            });
+            match r {
+                Ok(n) => return Ok(n),
+                Err(e) if tries < TRANSIENT_RETRIES => {
+                    tries += 1;
+                    tracing::warn!("downloading {shown}: {e:#}; retrying");
+                    std::thread::sleep(Duration::from_secs(2u64.pow(tries)));
+                }
+                Err(e) => return Err(e.context(format!("downloading {shown}"))),
+            }
+        }
     }
 
     /// Every object under `rel` (recursively).
@@ -436,6 +489,28 @@ async fn upload_once(store: &Arc<dyn ObjectStore>, path: &ObjPath, local: &Path)
             Err(anyhow!(e))
         }
     }
+}
+
+/// Sleep a little after losing a compare-and-swap race (jittered, growing).
+pub fn conflict_backoff(attempt: u32) {
+    let ms = 5 + (attempt as u64).min(20) * 10 + jitter() % 50;
+    std::thread::sleep(Duration::from_millis(ms));
+}
+
+async fn read_json<T: DeserializeOwned>(
+    store: &Arc<dyn ObjectStore>,
+    path: &ObjPath,
+    shown: &str,
+) -> Result<Option<(T, UpdateVersion)>> {
+    let r = match store.get_opts(path, GetOptions::default()).await {
+        Ok(r) => r,
+        Err(object_store::Error::NotFound { .. }) => return Ok(None),
+        Err(e) => return Err(anyhow!(e).context(format!("reading {shown}"))),
+    };
+    let version = UpdateVersion { e_tag: r.meta.e_tag.clone(), version: r.meta.version.clone() };
+    let bytes = r.bytes().await.with_context(|| format!("reading {shown}"))?;
+    let v = serde_json::from_slice(&bytes).with_context(|| format!("parsing {shown}"))?;
+    Ok(Some((v, version)))
 }
 
 fn jitter() -> u64 {

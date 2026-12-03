@@ -161,7 +161,7 @@ impl MassiveServer {
         &self,
         Parameters(a): Parameters<MarketArgs>,
     ) -> Result<CallToolResult, String> {
-        let engine = self.engine().await;
+        let engine = self.engine().await?;
         let d = MarketRequest::default();
         let req = MarketRequest {
             table: a.table.unwrap_or(d.table),
@@ -209,7 +209,7 @@ impl MassiveServer {
         &self,
         Parameters(a): Parameters<ScreenArgs>,
     ) -> Result<CallToolResult, String> {
-        let engine = self.engine().await;
+        let engine = self.engine().await?;
         let d = ScreenRequest::default();
         let req = ScreenRequest {
             table: a.table.unwrap_or(d.table),
@@ -264,7 +264,7 @@ impl MassiveServer {
         &self,
         Parameters(a): Parameters<AnalyzeArgs>,
     ) -> Result<Json<AnalyzeOutput>, String> {
-        let engine = self.engine().await;
+        let engine = self.engine().await?;
         let d = AnalyzeRequest::default();
         let req = AnalyzeRequest {
             table: a.table.unwrap_or(d.table),

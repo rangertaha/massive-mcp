@@ -24,35 +24,41 @@ pub const URI_TABLE_PREFIX: &str = "massive://table/";
 pub const URI_TABLE_TEMPLATE: &str = "massive://table/{name}";
 
 /// Live state at connect time, appended to the instructions (kept short).
-pub async fn snapshot(engine: &Engine, cfg: &Config) -> String {
+/// Lake summary for the instructions sent at connect. Read from the
+/// manifest only (fast even for a bucket) and given a few seconds at most:
+/// the client's connect handshake must never wait on storage.
+pub async fn snapshot(lake: &massive_core::lake::Lake, cfg: &Config) -> String {
     let mut out = String::from("\nState at connect (call list_datasets for live numbers):\n");
-    match engine.tables().await {
-        Ok(t) if !t.is_empty() => {
-            for t in t.iter().take(30) {
-                let c = &t.coverage;
+    out.push_str(&format!(
+        "- lake: {} ({})\n",
+        lake.location(),
+        if lake.is_remote() { "cloud bucket" } else { "local directory" }
+    ));
+    let l2 = lake.clone();
+    let manifest = tokio::time::timeout(
+        std::time::Duration::from_secs(8),
+        tokio::task::spawn_blocking(move || l2.load_manifest()),
+    )
+    .await;
+    match manifest {
+        Ok(Ok(Ok(m))) if !m.tables.is_empty() => {
+            for t in m.tables.keys().take(30) {
+                let c = m.coverage(t);
                 let range = match (c.first_date, c.last_date) {
                     (Some(a), Some(b)) => format!("{a}..{b}"),
                     _ => "-".into(),
                 };
-                out.push_str(&format!(
-                    "- {}: {range}, {} days, {} rows\n",
-                    t.name, c.files, c.rows
-                ));
+                out.push_str(&format!("- {t}: {range}, {} days, {} rows\n", c.files, c.rows));
             }
-            if t.len() > 30 {
-                out.push_str(&format!("- ... {} more tables\n", t.len() - 30));
+            if m.tables.len() > 30 {
+                out.push_str(&format!("- ... {} more tables\n", m.tables.len() - 30));
             }
         }
-        Ok(_) => out.push_str("- no local data yet (find_gaps / sync_plan / sync_start)\n"),
-        Err(e) => out.push_str(&format!("- tables unavailable: {e:#}\n")),
+        Ok(Ok(Ok(_))) => out.push_str("- no local data yet (find_gaps / sync_plan / sync_start)\n"),
+        Ok(Ok(Err(e))) => out.push_str(&format!("- tables unavailable: {e:#}\n")),
+        _ => out.push_str("- (storage slow to answer; call list_datasets)\n"),
     }
-    for (name, err) in engine.broken_tables() {
-        out.push_str(&format!(
-            "- {name}: UNAVAILABLE ({})\n",
-            err.chars().take(120).collect::<String>()
-        ));
-    }
-    match access::load(engine.lake()) {
+    match access::load(lake) {
         Some(r) => {
             // compact: `us_futures_cme/{quotes,trades}`, grouped by start date
             fn group<'a>(names: impl Iterator<Item = &'a str>) -> String {
@@ -183,13 +189,18 @@ pub fn instructions() -> String {
 plus {} technical indicators.\n\
 Workflow: list_datasets -> (find_gaps / sync_plan / sync_start to download or backfill) -> \
 get_bars with structured indicator specs, or query with SQL. Whole-market: market_overview, \
-screen; multi-ticker stats: analyze_tickers. Setup/403 problems: doctor; data integrity: verify_lake.\n\
+screen; multi-ticker stats: analyze_tickers. Copy tables to a folder / external drive: \
+export_plan -> export_start -> export_status. Live (today's) data: live_status / live_start \
+(rows land in the normal tables). Setup/403 problems: doctor; data integrity: verify_lake.\n\
 Rules: always filter on `date` (DATE partition column); timestamps are UTC; prices are \
 unadjusted; indicators are window functions computed per ticker in time order.\n\
 Coverage: stocks, options, indices and futures are US markets only (futures include global \
 contracts traded on CME/CBOT/NYMEX/COMEX); crypto and forex are global. There is no \
 non-US exchange data (no LSE, TSE, ...): for other markets use US-listed ADRs/ETFs \
 (e.g. EWJ, FXI, VGK, TSM), forex pairs or futures, and say that you did. Details in {URI_GUIDE}.\n\
+News: table `news` (REST API, since 2016; sync with dataset `news`): one row per article with \
+published_utc, title, description, publisher_name, tickers (list: filter with \
+array_has(tickers, 'AAPL')) and insights (list of per-ticker sentiment structs).\n\
 Read resource {URI_GUIDE} for conventions and examples, {URI_INDICATORS} for the catalog, \
 {URI_TABLE_TEMPLATE} for one table, {URI_ACCESS} for the plan. Prompts market_brief, \
 research_tickers and data_health walk through common tasks.\n\
@@ -211,6 +222,7 @@ pub fn guide() -> String {
 | Futures | `us_futures_{cme,cbot,nymex,comex}_*` | US exchanges, global underlyings: rates, equity index, FX, energy, metals, grains |
 | Crypto | `crypto_*` (`global_crypto`) | Global, e.g. `X:BTCUSD` |
 | Forex | `forex_*` (`global_forex`) | Global currency pairs, e.g. `C:EURUSD` |
+| News | `news` (REST API, not flat files) | Articles since 2016 with tickers, keywords and per-ticker sentiment (`insights`) |
 
 - There is NO non-US exchange data: no London, Tokyo, Frankfurt, Hong Kong, Toronto, ...
   listings, and no non-US indices such as FTSE 100, Nikkei 225 or DAX.
@@ -231,6 +243,20 @@ pub fn guide() -> String {
 - Day bars have window_start at 05:00 UTC (midnight US/Eastern).
 - Options tickers look like `O:SPY250117C00500000`; crypto `X:BTCUSD`; forex `C:EURUSD`; indices `I:SPX`.
 - Prices are unadjusted for splits/dividends.
+- `news` (REST API, articles since 2016): id, published_utc (Timestamp ns UTC), title,
+  author, description, article_url, amp_url, image_url, publisher_name,
+  publisher_homepage_url, tickers (List<Utf8>), keywords (List<Utf8>), insights
+  (List<Struct{ticker, sentiment, sentiment_reasoning}>), partitioned by publication date.
+  SELECT published_utc, publisher_name, title FROM news
+  WHERE date >= DATE '2025-01-01' AND array_has(tickers, 'AAPL') ORDER BY published_utc;
+  Per-ticker sentiment: SELECT x['ticker'], x['sentiment'], count(*) FROM
+  (SELECT unnest(insights) AS x FROM news WHERE date >= DATE '2025-01-01') GROUP BY 1, 2;
+  Join to prices on ticker and date for news-vs-return studies.
+
+## Where the data lives
+- list_datasets.storage says `local` (a directory) or `cloud` (a bucket, e.g. gs://...).
+  A cloud lake is shared: other machines may be syncing into it, so new days can appear
+  between calls. Queries always see complete days only.
 
 ## Performance
 - ALWAYS filter on `date` (e.g. `date >= DATE '2025-01-01'`): it prunes whole files.
@@ -277,6 +303,29 @@ Two ways:
 - Flat files for a trading day appear ~11:00 ET the next day.
 - Plans limit datasets and history (HTTP 403 "not entitled"). doctor with probe_access=true
   shows exactly what the plan includes and makes sync plans skip the rest (outside_plan).
+- News: sync_start {"dataset":"news","from":"2016-06-01"}. It comes from the REST API, so
+  download sizes are unknown in advance (plans show 0 GiB); the last 3 days are always
+  re-fetched because articles keep arriving.
+
+## Live data (WebSocket)
+- A live consumer writes minute bars (stocks_minute, crypto_minute, forex_minute) and index
+  values (us_indices_values) for TODAY into the same tables, every live.flush_secs (default
+  15 min). Feeds marked `delayed` in live_status.available_feeds lag 15 more minutes (plan).
+- live_status: is it running (here, or as the systemd service massive-live), per-feed rows,
+  last write, errors. live_start / live_stop control a consumer inside this server; for 24/7
+  ingestion the user runs `massive live install-service` instead.
+- Live rows have no `transactions` and may miss minutes around reconnects: the next day's
+  flat file (backfill) replaces the whole day with the complete record.
+- For "latest price" questions: query the table for today's date, ORDER BY window_start DESC.
+
+## Exporting to a folder (external drive)
+- export_plan {"dir":"/mnt/usb/data","tables":["stocks_day"],"from":"2024-01-01"} -> what
+  would be copied; export_start (same args) -> background job; export_status to follow it;
+  export_cancel to stop. The folder must already exist: ask the user for the path.
+- The folder becomes a self-contained Parquet lake (Hive layout + manifest) readable by
+  DuckDB/Polars/Spark, or by massive with --data-dir. Re-running skips days already there.
+- To save just a query result instead, use query with `export` (one file in the exports dir).
+- Disabled when mcp.allow_export = false.
 "#
     .to_string()
 }

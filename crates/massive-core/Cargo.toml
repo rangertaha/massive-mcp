@@ -10,6 +10,7 @@ massive-ta.workspace = true
 datafusion.workspace = true
 object_store.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 futures.workspace = true
 serde.workspace = true
 serde_json.workspace = true

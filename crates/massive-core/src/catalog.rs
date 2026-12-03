@@ -88,6 +88,8 @@ const KNOWN: &[Known] = &[
     ("forex_quotes", "global_forex/quotes_v1", None, false),
     ("indices_day", "us_indices/day_aggs_v1", None, true),
     ("indices_minute", "us_indices/minute_aggs_v1", None, true),
+    // Not a flat file: fetched from the REST API (see `news`).
+    ("news", crate::news::PREFIX, None, false),
 ];
 
 /// All datasets with a friendly name.

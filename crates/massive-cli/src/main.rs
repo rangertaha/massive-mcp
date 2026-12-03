@@ -56,6 +56,8 @@ enum Command {
     Prune(commands::prune::PruneArgs),
     /// Check the lake's integrity (and --repair it).
     Verify(commands::verify::VerifyArgs),
+    /// Copy tables (or a date range) to a folder, e.g. an external drive.
+    Export(commands::export::ExportArgs),
     /// Mirror the lake to a backup dir (e.g. external drive).
     Backup(commands::storage::MirrorArgs),
     /// Restore the lake from a backup dir.
@@ -63,6 +65,9 @@ enum Command {
     /// Show, move (e.g. onto an external drive) or push the lake to cloud storage.
     #[command(subcommand)]
     Storage(commands::storage::StorageCmd),
+    /// Live WebSocket feeds into the lake (run, status, systemd service).
+    #[command(subcommand)]
+    Live(commands::live::LiveCmd),
     /// Run the MCP server on stdio.
     Mcp,
 }
@@ -108,9 +113,11 @@ async fn main() -> Result<()> {
         Command::Doctor(a) => commands::doctor::run(a, &cfg).await,
         Command::Verify(a) => commands::verify::run(a, &cfg).await,
         Command::Prune(a) => commands::prune::run(a, &cfg),
+        Command::Export(a) => commands::export::run(a, &cfg),
         Command::Backup(a) => commands::storage::backup(a, &cfg),
         Command::Restore(a) => commands::storage::restore(a, &cfg),
         Command::Storage(c) => commands::storage::storage(c, &cfg, data_dir_overridden),
+        Command::Live(c) => commands::live::run(c, &cfg).await,
         Command::Mcp => massive_mcp::serve_stdio(cfg).await,
     }
 }

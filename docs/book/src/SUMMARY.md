@@ -13,6 +13,7 @@
 - [Using the CLI](guide/cli.md)
 - [Datasets](guide/datasets.md)
 - [Downloading and backfill](guide/sync.md)
+- [Live feeds](guide/live.md)
 - [Querying with SQL](guide/querying.md)
 - [Technical indicators](guide/indicators.md)
 - [Storage and backups](guide/storage.md)

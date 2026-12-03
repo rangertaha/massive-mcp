@@ -81,7 +81,11 @@ pub async fn run(a: SyncArgs, cfg: &Config) -> Result<()> {
     eprintln!("dataset:  {} ({})", plan.table, plan.prefix);
     eprintln!("range:    {} .. {}", plan.from, plan.to);
     eprintln!("files:    {} to fetch, {} up to date", plan.files_to_fetch, plan.files_up_to_date);
-    eprintln!("download: {}", human_bytes(plan.download_bytes));
+    if massive_core::news::is_rest(&plan.prefix) {
+        eprintln!("download: from the REST API (size known once fetched)");
+    } else {
+        eprintln!("download: {}", human_bytes(plan.download_bytes));
+    }
     if let Some(note) = &plan.access_note {
         eprintln!("note:     {note}");
     }

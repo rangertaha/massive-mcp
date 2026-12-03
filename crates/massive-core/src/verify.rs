@@ -114,6 +114,9 @@ pub fn verify(lake: &Lake, deep: bool) -> Result<VerifyReport> {
         let entries = manifest.tables.get(table).cloned().unwrap_or_default();
         for (date, entry) in &entries {
             r.days += 1;
+            if entry.rows == 0 {
+                continue; // an empty day (e.g. no news) has no files
+            }
             let files = parquet_files(&lake.partition_dir(table, *date));
             if files.is_empty() {
                 r.issues.push(Issue {
@@ -214,6 +217,9 @@ fn verify_remote(lake: &Lake, deep: bool) -> Result<VerifyReport> {
     for (table, entries) in &manifest.tables {
         for (date, entry) in entries {
             r.days += 1;
+            if entry.rows == 0 {
+                continue; // an empty day (e.g. no news) has no files
+            }
             let dir = Lake::partition_rel(table, *date);
             let issue = |kind, detail: String| Issue {
                 kind,

@@ -10,6 +10,7 @@ name = "massive"
 path = "src/main.rs"
 
 [dependencies]
+dirs.workspace = true
 massive-core.workspace = true
 massive-ta.workspace = true
 massive-mcp.workspace = true

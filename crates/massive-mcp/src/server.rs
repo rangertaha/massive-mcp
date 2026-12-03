@@ -19,10 +19,15 @@ use crate::jobs::JobManager;
 #[derive(Clone)]
 pub struct MassiveServer {
     pub(crate) cfg: Arc<Config>,
-    pub(crate) engine: Arc<RwLock<Engine>>,
+    /// Built in the background after connect (see [`MassiveServer::engine`]).
+    pub(crate) engine: Arc<tokio::sync::OnceCell<RwLock<Engine>>>,
     pub(crate) jobs: JobManager,
     /// Serializes job starts (cap check + insert).
     pub(crate) start_lock: Arc<std::sync::Mutex<()>>,
+    /// Export-to-folder jobs.
+    pub(crate) exports: crate::tools::export::ExportJobs,
+    /// Live feeds started by this server.
+    pub(crate) live: Arc<tokio::sync::Mutex<Option<crate::tools::live::LiveRun>>>,
     tool_router: ToolRouter<Self>,
     prompt_router: PromptRouter<Self>,
     /// Static guidance plus a snapshot of the lake taken at startup.
@@ -31,32 +36,60 @@ pub struct MassiveServer {
 
 impl MassiveServer {
     pub async fn new(cfg: Config) -> Result<Self> {
-        let engine = Engine::new(&cfg).await?;
+        // Answer the client's handshake at once: the engine (which lists the
+        // lake, possibly a bucket) is built in the background, and the first
+        // tool call that needs it waits for it.
+        let lake = massive_core::lake::Lake::for_config(&cfg, cfg.ensure_data_dir()?)?;
         let instructions =
-            format!("{}\n{}", context::instructions(), context::snapshot(&engine, &cfg).await);
-        Ok(Self {
+            format!("{}\n{}", context::instructions(), context::snapshot(&lake, &cfg).await);
+        let server = Self {
             cfg: Arc::new(cfg),
-            engine: Arc::new(RwLock::new(engine)),
+            engine: Arc::default(),
             jobs: JobManager::default(),
             start_lock: Arc::default(),
+            exports: Default::default(),
+            live: Default::default(),
             tool_router: Self::data_router()
                 + Self::indicators_router()
                 + Self::insights_router()
                 + Self::sync_router()
+                + Self::export_router()
+                + Self::live_router()
                 + Self::health_router(),
             prompt_router: Self::prompt_router(),
             instructions: Arc::new(instructions),
-        })
+        };
+        let warm = server.clone();
+        tokio::spawn(async move {
+            if let Err(e) = warm.engine_lock().await {
+                tracing::warn!("loading the lake: {e}");
+            }
+        });
+        Ok(server)
+    }
+
+    /// The engine, built on first use (one build even with concurrent
+    /// callers; a failed build is retried by the next call).
+    async fn engine_lock(&self) -> Result<&RwLock<Engine>, String> {
+        self.engine
+            .get_or_try_init(|| async {
+                Engine::new(&self.cfg)
+                    .await
+                    .map(RwLock::new)
+                    .map_err(|e| format!("loading the lake: {e:#}"))
+            })
+            .await
     }
 
     /// Re-register tables if a sync created new ones.
     pub(crate) async fn refresh_engine(&self) {
+        let Ok(engine) = self.engine_lock().await else { return };
         // Cheap check under the read lock; only take the write lock (which
         // waits for in-flight readers) when the set of tables really changed.
-        if !self.engine.read().await.needs_refresh() {
+        if !engine.read().await.needs_refresh() {
             return;
         }
-        let mut e = self.engine.write().await;
+        let mut e = engine.write().await;
         if let Err(err) = e.refresh_if_changed().await {
             tracing::warn!("engine refresh failed: {err:#}");
         }
@@ -65,9 +98,10 @@ impl MassiveServer {
     /// A snapshot of the engine to run work on without holding the lock, so a
     /// long query/export never blocks other calls (Engine clones are cheap:
     /// they share the DataFusion session).
-    pub(crate) async fn engine(&self) -> Engine {
+    pub(crate) async fn engine(&self) -> Result<Engine, String> {
+        let engine = self.engine_lock().await?;
         self.refresh_engine().await;
-        self.engine.read().await.clone()
+        Ok(engine.read().await.clone())
     }
 
     /// Row cap for a call: the agent may ask for fewer, never more, than config.
@@ -139,12 +173,14 @@ impl ServerHandler for MassiveServer {
         let uri = request.uri.as_str();
         let text = match uri {
             context::URI_GUIDE => context::guide(),
-            context::URI_SCHEMA => context::schema(&self.engine().await).await,
+            context::URI_SCHEMA => context::schema(&self.engine().await.map_err(internal)?).await,
             context::URI_INDICATORS => context::indicators_catalog(),
-            context::URI_ACCESS => context::access_markdown(&self.engine().await),
+            context::URI_ACCESS => {
+                context::access_markdown(&self.engine().await.map_err(internal)?)
+            }
             _ if uri.starts_with(context::URI_TABLE_PREFIX) => {
                 let name = &uri[context::URI_TABLE_PREFIX.len()..];
-                context::table_markdown(&self.engine().await, name)
+                context::table_markdown(&self.engine().await.map_err(internal)?, name)
                     .await
                     .map_err(|e| ErrorData::invalid_params(e, None))?
             }
@@ -155,4 +191,8 @@ impl ServerHandler for MassiveServer {
         ])
         .into())
     }
+}
+
+fn internal(e: String) -> ErrorData {
+    ErrorData::internal_error(e, None)
 }
