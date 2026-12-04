@@ -2545,7 +2545,7 @@ dependencies = [
 
 [[package]]
 name = "massive-cli"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2567,7 +2567,7 @@ dependencies = [
 
 [[package]]
 name = "massive-core"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -2595,7 +2595,7 @@ dependencies = [
 
 [[package]]
 name = "massive-mcp"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -2613,7 +2613,7 @@ dependencies = [
 
 [[package]]
 name = "massive-ta"
-version = "0.0.2"
+version = "0.0.3"
 dependencies = [
  "datafusion",
  "tokio",
