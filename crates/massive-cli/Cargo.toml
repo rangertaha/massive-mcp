@@ -4,6 +4,7 @@ description = "CLI for downloading Massive market data and querying it with Data
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "massive"

@@ -4,6 +4,7 @@ description = "MCP server exposing the massive Parquet lake to LLM agents"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 massive-core.workspace = true

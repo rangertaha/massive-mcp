@@ -4,6 +4,7 @@ description = "Technical-analysis indicators in pure Rust, with optional DataFus
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [features]
 default = ["sql"]

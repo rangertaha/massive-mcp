@@ -4,6 +4,7 @@ description = "Massive flat-file/REST ingest into a Parquet lake, queried with D
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 massive-ta.workspace = true
