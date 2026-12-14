@@ -200,9 +200,10 @@ fn copy_day(
             }
         }
         anyhow::ensure!(n > 0 || e.rows == 0, "no files found for this day");
-        // durable before it becomes visible
+        // durable before it becomes visible (Windows only flushes a handle
+        // opened for writing)
         for f in std::fs::read_dir(&staging)?.flatten() {
-            std::fs::File::open(f.path())?.sync_all()?;
+            std::fs::OpenOptions::new().write(true).open(f.path())?.sync_all()?;
         }
         let mut entry = e.clone();
         entry.files.clear();
@@ -251,7 +252,7 @@ mod tests {
         assert_eq!((p.days, p.bytes), (3, 9));
         let no = AtomicBool::new(false);
         let r = export(&src, &req, &p, 2, &|_| {}, &no).unwrap();
-        assert_eq!((r.days, r.files, r.failed), (3, 3, 0));
+        assert_eq!((r.days, r.files, r.failed), (3, 3, 0), "{:?}", r.errors);
         let dst = Lake::new(out.path());
         assert!(dst.has_partition("t", d(2)) && dst.has_partition("t", d(4)));
         assert!(!dst.has_partition("t", d(1)) && !dst.has_partition("t", d(5)));
