@@ -10,13 +10,12 @@ Everything the CLI does is available as Rust crates:
 
 ## Add the dependency
 
-The crates are not on crates.io yet; depend on the Git repository, pinned to
-a release tag:
+The crates are on crates.io:
 
 ```toml
 [dependencies]
-massive-ta   = { git = "https://github.com/rangertaha/massive-mcp", tag = "v0.0.3" }
-massive-core = { git = "https://github.com/rangertaha/massive-mcp", tag = "v0.0.3" }
+massive-ta   = "0.0.4"
+massive-core = "0.0.4"
 tokio  = { version = "1", features = ["full"] }   # massive-core is async
 anyhow = "1"
 ```
@@ -24,7 +23,7 @@ anyhow = "1"
 `massive-ta` without DataFusion (pure computation, no dependencies):
 
 ```toml
-massive-ta = { git = "https://github.com/rangertaha/massive-mcp", tag = "v0.0.3", default-features = false }
+massive-ta = { version = "0.0.4", default-features = false }
 ```
 
 The workspace pins Rust 1.95 (`rust-toolchain.toml`); use the same or newer.
