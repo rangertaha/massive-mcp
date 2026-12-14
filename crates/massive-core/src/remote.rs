@@ -334,9 +334,9 @@ impl Remote {
         })
     }
 
-    /// Upload a local file (multipart above [`PART_SIZE`]). Returns its size.
-    /// At most [`MAX_UPLOADS`] files upload at once process-wide, each with
-    /// [`PART_CONCURRENCY`] parts in flight, so many parallel syncs can't
+    /// Upload a local file (multipart above `PART_SIZE`). Returns its size.
+    /// At most `MAX_UPLOADS` files upload at once process-wide, each with
+    /// `PART_CONCURRENCY` parts in flight, so many parallel syncs can't
     /// open more connections than the uplink can serve (connects then time
     /// out). A failed upload is aborted and retried.
     pub fn upload(&self, local: &Path, rel: &str) -> Result<u64> {
