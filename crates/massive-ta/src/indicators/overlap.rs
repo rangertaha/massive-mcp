@@ -567,8 +567,8 @@ fn hwma(i: &[&[f64]], p: &[f64]) -> Vec<f64> {
     })
 }
 
-/// CMO as the Go reference computes it (sum-seeded, then Wilder-smoothed).
-fn cmo_go(x: &[f64], n: usize) -> Vec<f64> {
+/// CMO like `cmo`, but 0 instead of `NaN` when the price doesn't move.
+fn cmo_or_zero(x: &[f64], n: usize) -> Vec<f64> {
     let len = x.len();
     let mut out = nan_vec(len);
     if len <= n {
@@ -586,6 +586,9 @@ fn cmo_go(x: &[f64], n: usize) -> Vec<f64> {
     }
     out[n] = ratio(gain, loss);
     let pf = n as f64;
+    // Wilder smoothing starts from the averages of the first window
+    gain /= pf;
+    loss /= pf;
     for k in (n + 1)..len {
         let ch = x[k] - x[k - 1];
         let (g, l) = if ch > 0.0 { (ch, 0.0) } else { (0.0, -ch) };
@@ -604,7 +607,7 @@ fn vidya(i: &[&[f64]], p: &[f64]) -> Vec<f64> {
         if x.len() <= cn {
             return out;
         }
-        let cmo = cmo_go(x, cn);
+        let cmo = cmo_or_zero(x, cn);
         let alpha = 2.0 / (n as f64 + 1.0);
         out[cn] = x[cn];
         for k in (cn + 1)..x.len() {
@@ -1296,6 +1299,13 @@ mod tests {
         let v = vidya(&[&x], &[3.0, 2.0]);
         assert!(v[1].is_nan() && near(v[2], x[2]));
         assert!(near(v[3], 0.5 * x[3] + 0.5 * x[2]));
+    }
+
+    #[test]
+    fn vidya_seeds_cmo_with_averages() {
+        // CMO(2) of 0,1,0,1 is 0 then 50, so alpha is 0.5 * 0.5 on bar 3
+        let v = vidya(&[&[0.0, 1.0, 0.0, 1.0]], &[3.0, 2.0]);
+        assert!(near(v[2], 0.0) && near(v[3], 0.25));
     }
 
     #[test]

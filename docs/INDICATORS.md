@@ -81,8 +81,7 @@ Bugs fixed rather than copied (from tamcp, or found in the bug hunt):
 - `ultosc`: periods sorted so the shortest always has weight 4 (as TA-Lib).
 - `decycler`: Ehlers' `0.707·2π/P` (period 4 used to diverge).
 - `mfisignal` / `mfismooth`: no money flow at all gives `NULL`, like `mfi`.
-- `cmo`: tamcp applies Wilder averaging to a *sum*; the port follows TA-Lib.
-  (`vidya` keeps a private copy of tamcp's CMO to match tamcp's VIDYA.)
+- `cmo` and `vidya`: tamcp applied Wilder averaging to a *sum*; the port follows TA-Lib.
 - `gd`: tamcp's second EMA is seeded from zero padding.
 - `ichimoku`: negative displacement would index out of range; it is clamped.
 - `mfi`: no flow at all gives `NULL` instead of 100.
