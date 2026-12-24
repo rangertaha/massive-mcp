@@ -235,7 +235,7 @@ fn query_formats_and_exports() {
 
     let limited = env.run(&["query", "-f", "csv", "-l", "2", "SELECT ticker FROM stocks_day"]);
     assert_eq!(String::from_utf8_lossy(&limited.stdout).lines().count(), 3);
-    assert!(String::from_utf8_lossy(&limited.stderr).contains("more available"));
+    assert!(String::from_utf8_lossy(&limited.stderr).contains("for more use --limit"));
 
     let out = env.root.join("out.parquet");
     env.ok(&["query", "-o", out.to_str().unwrap(), "SELECT * FROM stocks_day"]);
@@ -474,4 +474,95 @@ fn prune_retention_and_drop() {
     assert!(!env.ok(&["datasets"]).contains("indices_day"));
     assert!(env.ok(&["prune"]).contains("nothing to prune"));
     env.fails(&["prune", "--drop", "nope"]);
+}
+
+#[test]
+#[ignore = "end-to-end: needs Massive credentials"]
+fn tickers_snapshot_joins_to_prices() {
+    let env = Env::new();
+    env.sync("stocks_day", WEEK[0], WEEK[0]);
+    env.ok(&["sync", "tickers"]); // no --from: there is no history
+    assert_eq!(env.scalar("SELECT name FROM tickers WHERE ticker = 'AAPL'"), "Apple Inc.");
+    assert_eq!(env.int("SELECT count(*) - count(DISTINCT ticker) FROM tickers"), 0);
+    assert_eq!(env.int("SELECT count(DISTINCT market) FROM tickers"), 4);
+    assert!(env.int("SELECT count(*) FROM tickers WHERE NOT active") > 0);
+    // nearly every traded stock has a name
+    let named = env.int(
+        "SELECT 100 * count(t.name) / count(*) FROM stocks_day s \
+         LEFT JOIN tickers t ON s.ticker = t.ticker",
+    );
+    assert!(named >= 98, "only {named}% of stocks_day tickers are in `tickers`");
+    // search by symbol and by name
+    for q in ["aapl", "apple inc"] {
+        let out = env.ok(&["tickers", q, "--market", "stocks", "-f", "csv"]);
+        assert!(out.lines().nth(1).unwrap().starts_with("AAPL,Apple Inc."), "{out}");
+    }
+    assert!(env.ok(&["tickers", "bitcoin", "-m", "crypto"]).contains("X:BTC-USD"));
+
+    // copy the lake to a "drive", switch to it, and work there
+    let drive = env.root.join("drive");
+    std::fs::create_dir(&drive).unwrap();
+    let conf = env.root.join("config.toml");
+    let on = |lake: Option<&std::path::Path>, args: &[&str]| {
+        let mut c = env.cmd();
+        c.env("MASSIVE_CONFIG", &conf).env_remove("MASSIVE_DATA_DIR");
+        if let Some(l) = lake {
+            c.arg("--data-dir").arg(l);
+        }
+        let o = c.args(args).output().unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert!(o.status.success(), "{args:?}: {err}");
+        String::from_utf8(o.stdout).unwrap() + &err
+    };
+    let dir = drive.to_str().unwrap();
+    let out = on(Some(&env.data), &["export", dir, "--use"]);
+    assert!(out.contains("now using") && out.contains(dir), "{out}");
+    let count = "SELECT count(*) AS n FROM tickers";
+    let n = env.int(count).to_string();
+    let out = on(None, &["query", count, "-f", "csv"]);
+    assert_eq!(out.lines().nth(1), Some(n.as_str()), "{out}");
+    assert!(on(None, &["verify", "--deep"]).contains("no problems found"));
+    assert!(on(Some(&env.data), &["export", dir]).contains("0 day(s)"));
+
+    // a second backfill on the same day has nothing to do
+    let out = env.ok(&["backfill", "tickers", "--dry-run"]);
+    assert!(out.contains("0 file(s) missing"), "{out}");
+    assert!(env.fails(&["sync", "stocks_day"]).contains("massive sync stocks_day --from"));
+}
+
+#[test]
+#[ignore = "end-to-end: needs Massive credentials"]
+fn splits_and_dividends_adjust_prices() {
+    let env = Env::new();
+    // NVDA split 10:1 on 2024-06-10
+    env.sync("stocks_day", "2024-06-06", "2024-06-11");
+    env.ok(&["sync", "splits"]);
+    env.ok(&["sync", "dividends"]);
+    assert!(env.int("SELECT count(*) FROM splits") > 28_000);
+    assert!(env.int("SELECT count(*) FROM dividends") > 400_000);
+    for t in ["splits", "dividends"] {
+        assert_eq!(env.int(&format!("SELECT count(*) - count(DISTINCT id) FROM {t}")), 0);
+    }
+    let nvda = "ticker = 'NVDA' AND execution_date = DATE '2024-06-10'";
+    assert_eq!(env.int(&format!("SELECT CAST(split_to AS INT) FROM splits WHERE {nvda}")), 10);
+    // our factor is the publisher's, for every split of a few companies
+    let off = "SELECT count(*) FROM (SELECT a.historical_adjustment_factor AS f, \
+         exp(sum(ln(b.split_from / b.split_to))) AS g FROM splits a JOIN splits b \
+         ON a.ticker = b.ticker AND b.execution_date >= a.execution_date \
+         WHERE a.ticker IN ('NVDA', 'AAPL', 'TSLA', 'AMZN', 'GOOGL') \
+         AND b.execution_date <= current_date() GROUP BY a.id, a.historical_adjustment_factor) \
+         WHERE abs(f - g) > 0.00001";
+    assert_eq!(env.int(off), 0);
+    // the adjusted price doesn't jump
+    let jump = "SELECT CAST(100 * max(abs(r)) AS BIGINT) FROM (SELECT p.close \
+         * CASE WHEN p.date < s.execution_date THEN s.split_from / s.split_to ELSE 1 END \
+         / lag(p.close * CASE WHEN p.date < s.execution_date THEN s.split_from / s.split_to ELSE 1 END) \
+         OVER (ORDER BY p.date) - 1 AS r FROM stocks_day p JOIN splits s ON s.ticker = p.ticker \
+         WHERE s.execution_date = DATE '2024-06-10' AND p.ticker = 'NVDA')";
+    assert!(env.int(jump) < 10);
+    assert!(env
+        .ok(&["backfill", "splits", "dividends", "--dry-run"])
+        .contains("0 file(s) missing"));
+    // a table by day needs a start
+    assert!(env.fails(&["sync", "etf_constituents"]).contains("--from"));
 }

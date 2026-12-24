@@ -11,6 +11,8 @@
 
 #![allow(dead_code)]
 
+pub mod mcp;
+
 use std::path::PathBuf;
 use std::process::{Command, Output};
 use std::sync::Once;
@@ -48,6 +50,12 @@ pub fn require_credentials() {
              massive config set --user s3_access_key <ACCESS_KEY_ID>\n  \
              massive config set --user s3_secret_key <SECRET_ACCESS_KEY>\n\
              (or set MASSIVE_S3_ACCESS_KEY / MASSIVE_S3_SECRET_KEY)"
+        );
+        // MASSIVE_DATA_DIR overrides a storage.url in the config file, but
+        // not one in the environment: the tests would write to that lake.
+        assert!(
+            std::env::var_os("MASSIVE_STORAGE_URL").is_none(),
+            "end-to-end tests must not run against a cloud lake: unset MASSIVE_STORAGE_URL"
         );
     });
 }
