@@ -34,6 +34,7 @@ const PAGE_LIMIT: usize = 1000;
 /// Whether a dataset is served by the REST API rather than flat files.
 pub fn is_rest(prefix: &str) -> bool {
     prefix.starts_with("rest/")
+        || crate::rest_tables::find(prefix).is_some_and(|t| !t.is_snapshot())
 }
 
 /// Whether a synced day may still change (re-fetched on every sync).
@@ -249,27 +250,37 @@ impl Rest {
         })
     }
 
-    /// GET a page (rate limited; 429 / 5xx / network errors retried with
-    /// backoff). Returns the page and its size in bytes.
-    async fn page(&self, url: &str) -> Result<(Page, u64)> {
+    /// Absolute URL of an API path.
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    /// GET a page of `what` (rate limited; 429 / 5xx / network errors retried
+    /// with backoff). Returns the page and its size in bytes.
+    pub(crate) async fn get<T: serde::de::DeserializeOwned>(
+        &self,
+        url: &str,
+        what: &str,
+    ) -> Result<(T, u64)> {
         let key = self.key.as_deref().ok_or_else(|| {
-            anyhow!("news needs the REST API key: set api_key (or MASSIVE_API_KEY)")
+            anyhow!("{what} needs the REST API key: set api_key (or MASSIVE_API_KEY)")
         })?;
         let mut attempt = 0;
         loop {
             self.limiter.wait().await;
             let wait = match self.client.get(url).bearer_auth(key).send().await {
                 Ok(r) if r.status().is_success() => {
-                    let body = r.bytes().await.context("reading news response")?;
-                    let page: Page =
-                        serde_json::from_slice(&body).context("parsing news response")?;
+                    let body =
+                        r.bytes().await.with_context(|| format!("reading {what} response"))?;
+                    let page: T = serde_json::from_slice(&body)
+                        .with_context(|| format!("parsing {what} response"))?;
                     return Ok((page, body.len() as u64));
                 }
-                Ok(r) if r.status().as_u16() == 401 || r.status().as_u16() == 403 => {
-                    bail!(
-                        "news: HTTP {} (check api_key and that your plan includes news)",
-                        r.status()
-                    )
+                Ok(r) if r.status().as_u16() == 403 => {
+                    bail!("your Massive plan doesn't include `{what}` (HTTP 403)")
+                }
+                Ok(r) if r.status().as_u16() == 401 => {
+                    bail!("{what}: the API refused your key (HTTP 401); check api_key")
                 }
                 Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
                     let after = r
@@ -277,11 +288,11 @@ impl Rest {
                         .get("retry-after")
                         .and_then(|v| v.to_str().ok())
                         .and_then(|v| v.parse::<u64>().ok());
-                    let e = anyhow!("news: HTTP {}", r.status());
+                    let e = anyhow!("{what}: HTTP {}", r.status());
                     (after.map(Duration::from_secs), e)
                 }
-                Ok(r) => bail!("news: HTTP {} for {}", r.status(), redact(url)),
-                Err(e) => (None, anyhow!(e).context("news request")),
+                Ok(r) => bail!("{what}: HTTP {} for {}", r.status(), redact(url)),
+                Err(e) => (None, anyhow!(e).context(format!("{what} request"))),
             };
             attempt += 1;
             if attempt >= self.retries {
@@ -299,14 +310,13 @@ impl Rest {
         on_bytes: &(dyn Fn(u64) + Sync),
     ) -> Result<(Vec<Article>, u64)> {
         let next_day = date.succ_opt().context("date out of range")?;
-        let mut url = format!(
-            "{}/v2/reference/news?published_utc.gte={date}T00:00:00Z&published_utc.lt={next_day}T00:00:00Z\
-             &order=asc&sort=published_utc&limit={PAGE_LIMIT}",
-            self.base
-        );
+        let mut url = self.url(&format!(
+            "/v2/reference/news?published_utc.gte={date}T00:00:00Z&published_utc.lt={next_day}T00:00:00Z\
+             &order=asc&sort=published_utc&limit={PAGE_LIMIT}"
+        ));
         let (mut out, mut bytes) = (vec![], 0);
         loop {
-            let (page, n) = self.page(&url).await?;
+            let (page, n): (Page, u64) = self.get(&url, "news").await?;
             on_bytes(n);
             bytes += n;
             out.extend(page.results);

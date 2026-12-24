@@ -9,14 +9,22 @@ also returned as compact **CSV text**, which is what agents usually read —
 about 40% fewer tokens than JSON rows. Errors are returned as tool errors the
 agent can act on, e.g. *"unknown indicator `rsx`; did you mean: rsi"*.
 
+Arguments are forgiving, since models fill in schemas differently: `symbol` or
+`ticker` works for `tickers`, numbers and lists may arrive as text, indicators
+may be written `"rsi(close, 14)"`, and dates may be `today`, `yesterday` or an
+age such as `30d`, `6m`, `1y`. An argument that can't be placed is an error
+naming the valid ones; it is never ignored.
+
 ## Data
 
 | Tool | Arguments | Returns |
 |---|---|---|
 | `list_datasets` | — | Local tables: columns, rows, files, size, first/last date; tables that failed to load |
 | `describe_table` | `table`, `sample_rows` (≤50) | Column names/types and sample rows from the latest date |
+| `find_tickers` | `query`, `market`, `include_delisted`, `limit` | Tickers by symbol or name, best match first (needs the `tickers` table) |
+| `guide` | `topic`, `search` | The [resources](agents.md) as a tool, for clients that can't read resources |
 | `query` | `sql`, `max_rows`, `summary`, `export` | Rows (CSV text), or a per-column summary, or an exported file path |
-| `get_bars` | `table`, `tickers`, `from`, `to`, `indicators`, `ohlcv`, `summary`, `max_rows` | OHLCV + indicators per ticker, plus the SQL used |
+| `get_bars` | `table`, `tickers`, `from`, `to`, `indicators`, `ohlcv`, `summary`, `max_rows` | OHLCV + indicators per ticker, plus the SQL used. Without dates: the most recent bars |
 
 `summary: true` returns aggregates over **all** rows instead of raw rows —
 `rows`, and per column `min`/`max`/`mean`/`last` (per ticker for
@@ -49,6 +57,19 @@ parentheses only.
 | `build_indicator_sql` | `indicators`, `partition_by`, `order_by`, `table` | Exact SQL expressions to embed in a query |
 | `compute_indicator` | `name`, `inputs` (arrays), `params` | Output series and last values for data you pass in (no table needed) |
 
+## Models and Polars
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `train_model` | `name`, `kind`, `sql`, `target`, `features`, `test_share`, `gap_days`, settings per kind, `replace` | Metrics on training and on unseen days, importance of each feature; saves the [model](../guide/models.md) |
+| `list_models` | `name` | Saved models with their features, metrics and training query |
+| `predict` | `model`, `sql`, `max_rows` | The query's rows with a `prediction` column |
+| `delete_model` | `name` | |
+| `polars_query` | `lake_sql`, `sql`, `max_rows` | [Polars](../guide/polars.md) SQL on the result of a query |
+
+`guide` with topic `functions` lists the SQL functions for statistics,
+matrices, calculus, text and machine learning.
+
 ## Market and analysis
 
 | Tool | Arguments | Returns |
@@ -69,7 +90,7 @@ into SQL: only columns, indicator calls, numbers, `+ - * /`, comparisons and
 | `list_remote_datasets` | — | Every dataset in the bucket, and whether it exists locally |
 | `find_gaps` | `datasets`, `from`, `to` | Missing days per table as date ranges, with download size |
 | `sync_plan` | `dataset`, `from`, `to`, `force` | Dry run: files and GiB to download, whether it fits the cap |
-| `sync_start` | `dataset`, `from`, `to`, `force` | Starts a background job |
+| `sync_start` | `dataset`, `from`, `to`, `force` | Starts a background job (`tickers` needs no `from`) |
 | `backfill_start` | `datasets`, `from`, `to` | Background jobs filling every gap in local tables |
 | `sync_status` | `job_id` (optional) | Progress: files, bytes, rows, errors |
 | `sync_cancel` | `job_id` | Cancels a job; finished days are kept |

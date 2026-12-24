@@ -49,7 +49,7 @@ pub struct Config {
 }
 
 /// `[storage]`: where the lake lives when it is not on a local disk.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StorageConfig {
     /// `s3://bucket/prefix`, `gs://bucket/prefix` or `az://container/prefix`.
@@ -61,6 +61,15 @@ pub struct StorageConfig {
     /// `azure_storage_account_name`. Credentials are also read from the
     /// standard `AWS_*` / `GOOGLE_*` / `AZURE_*` environment variables.
     pub options: std::collections::BTreeMap<String, String>,
+    /// Disk space for cached cloud files (small files and footers), under
+    /// `data_dir`, in MiB. 0 = no cache.
+    pub cache_mb: u64,
+}
+
+impl Default for StorageConfig {
+    fn default() -> Self {
+        Self { url: String::new(), options: Default::default(), cache_mb: 4096 }
+    }
 }
 
 /// `[live]`: WebSocket feeds ingested into the lake by `massive live`.
@@ -329,15 +338,21 @@ impl Config {
             cur = cur.and_then(|v| v.get(*p));
         }
         let new_value: toml_edit::Value = match cur {
-            Some(toml::Value::Integer(_)) => {
-                value.parse::<i64>().with_context(|| format!("`{key}` expects an integer"))?.into()
-            }
-            Some(toml::Value::Float(_)) => {
-                value.parse::<f64>().with_context(|| format!("`{key}` expects a number"))?.into()
-            }
-            Some(toml::Value::Boolean(_)) => {
-                value.parse::<bool>().with_context(|| format!("`{key}` expects true/false"))?.into()
-            }
+            Some(toml::Value::Integer(_)) => value
+                .parse::<i64>()
+                .ok()
+                .with_context(|| format!("`{key}` must be a whole number, not `{value}`"))?
+                .into(),
+            Some(toml::Value::Float(_)) => value
+                .parse::<f64>()
+                .ok()
+                .with_context(|| format!("`{key}` must be a number, not `{value}`"))?
+                .into(),
+            Some(toml::Value::Boolean(_)) => value
+                .parse::<bool>()
+                .ok()
+                .with_context(|| format!("`{key}` must be true or false, not `{value}`"))?
+                .into(),
             Some(toml::Value::Array(_)) => {
                 let mut a = toml_edit::Array::new();
                 for s in value.split(',').map(str::trim).filter(|s| !s.is_empty()) {
@@ -349,7 +364,18 @@ impl Config {
             Some(_) => anyhow::bail!("`{key}` is a section, not a value"),
             None if parts.len() == 3 && parts[..2] == ["storage", "options"] => value.into(),
             None if parts.len() == 1 && OPTIONAL_KEYS.contains(&key) => value.into(),
-            None => anyhow::bail!("unknown config key `{key}`"),
+            None => {
+                let mut keys: Vec<String> = OPTIONAL_KEYS.iter().map(|k| k.to_string()).collect();
+                for (k, v) in defaults.as_table().into_iter().flatten() {
+                    match v.as_table() {
+                        Some(t) => keys.extend(t.keys().map(|x| format!("{k}.{x}"))),
+                        None => keys.push(k.clone()),
+                    }
+                }
+                keys.sort();
+                keys.dedup();
+                anyhow::bail!("unknown setting `{key}`; settings: {}", keys.join(", "))
+            }
         };
 
         let text = if path.exists() { std::fs::read_to_string(path)? } else { String::new() };
@@ -418,11 +444,20 @@ impl Config {
             self.s3_secret_key = Some(v);
         }
         if let Some(v) = env(ENV_DATA_DIR) {
-            self.data_dir = Some(PathBuf::from(v));
+            self.use_data_dir(PathBuf::from(v));
         }
         if let Some(v) = env(ENV_STORAGE_URL) {
             self.storage.url = v;
         }
+    }
+
+    /// Use the lake in `dir`, whatever the config files say: also turns off a
+    /// `storage.url` from them, or the request would quietly be ignored.
+    /// (`MASSIVE_STORAGE_URL` can still select a cloud lake with `dir` as its
+    /// work dir.)
+    pub fn use_data_dir(&mut self, dir: PathBuf) {
+        self.data_dir = Some(dir);
+        self.storage.url.clear();
     }
 
     /// The remote lake, if `storage.url` is set.

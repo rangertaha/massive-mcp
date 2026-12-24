@@ -39,8 +39,8 @@ impl IndicatorDef {
     /// Run with default parameters overridden by `params` (missing = default).
     pub fn run(&self, inputs: &[&[f64]], params: &[f64]) -> Vec<Vec<f64>> {
         let mut p: Vec<f64> = self.params.iter().map(|(_, d)| *d).collect();
-        let max = crate::core::MAX_PERIOD as f64;
-        for (slot, v) in p.iter_mut().zip(params) {
+        for ((slot, v), (name, _)) in p.iter_mut().zip(params).zip(self.params) {
+            let max = crate::core::param_limit(name);
             if !v.is_nan() {
                 // Bound every parameter (some indicators cast params to
                 // integers directly): no input can trigger huge allocations

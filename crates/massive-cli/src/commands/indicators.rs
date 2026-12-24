@@ -49,8 +49,7 @@ pub fn run(a: IndicatorsArgs) -> Result<()> {
 
 fn describe(name: &str) -> Result<()> {
     let Some(d) = massive_ta::lookup(name) else {
-        let hint = massive_ta::suggest(name, 6);
-        anyhow::bail!("unknown indicator `{name}`; did you mean: {}", hint.join(", "));
+        anyhow::bail!("{} (list them: massive indicators)", massive_ta::unknown(name));
     };
     println!("{} ({})", d.name, d.group);
     println!("  {}", d.description);

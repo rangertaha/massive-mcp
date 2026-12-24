@@ -17,9 +17,13 @@ use serde::Serialize;
 
 use crate::analytics::quote_ident;
 use crate::engine::{Engine, QueryResult};
+use crate::warmup;
 
 /// Latest date with data in `table`.
 pub async fn latest_date(engine: &Engine, table: &str) -> Result<NaiveDate> {
+    if let Some(d) = engine.days(table).last() {
+        return Ok(*d);
+    }
     let r = engine.query(&format!("SELECT max(date) AS d FROM {}", quote_ident(table)), 1).await?;
     let col = r.batches.first().map(|b| b.column(0).clone()).context("empty result")?;
     let dates = col.as_any().downcast_ref::<Date32Array>().context("date column")?;
@@ -42,6 +46,21 @@ pub async fn trading_day(
     requested: Option<NaiveDate>,
 ) -> Result<(NaiveDate, Option<NaiveDate>)> {
     let t = quote_ident(table);
+    // The manifest knows the days; asking SQL lists every file of the table.
+    let days = engine.days(table);
+    if !days.is_empty() {
+        let last = days[days.len() - 1];
+        let date = requested.unwrap_or(last);
+        return match days.binary_search(&date) {
+            Ok(i) => Ok((date, i.checked_sub(1).map(|i| days[i]))),
+            Err(0) => bail!("no data on or before {date} in `{table}`"),
+            Err(i) => bail!(
+                "no data for {date} in `{table}` (not a trading day, or not downloaded); the \
+                 latest earlier day is {}",
+                days[i - 1]
+            ),
+        };
+    }
     let date = match requested {
         None => latest_date(engine, table).await?,
         Some(d) => {
@@ -219,6 +238,22 @@ pub struct ScreenSql {
 /// Tokens are re-emitted separated by spaces, so no character sequence of the
 /// input can form an SQL comment (`--`, `/*`) or any token not listed here.
 fn translate(expr: &str, columns: &HashSet<String>, calls: &mut Vec<Call>) -> Result<String> {
+    use datafusion::sql::sqlparser::{dialect::GenericDialect, parser::Parser, tokenizer::Token};
+    let sql = translate_tokens(expr, columns, calls)?;
+    let whole = Parser::new(&GenericDialect)
+        .try_with_sql(&sql)
+        .and_then(|mut p| p.parse_expr().map(|_| p.peek_token().token == Token::EOF));
+    if !matches!(whole, Ok(true)) {
+        bail!("`{expr}` is not a complete expression; write e.g. `rsi(close, 14) < 30`");
+    }
+    Ok(sql)
+}
+
+fn translate_tokens(
+    expr: &str,
+    columns: &HashSet<String>,
+    calls: &mut Vec<Call>,
+) -> Result<String> {
     let chars: Vec<char> = expr.chars().collect();
     let mut toks: Vec<String> = vec![];
     let mut i = 0;
@@ -384,11 +419,17 @@ fn warmup_bars(call: &Call) -> usize {
     first_valid + (first_valid / 2).max(longest as usize).max(10)
 }
 
-/// Calendar days of history needed to warm up the indicators (about 1.5
-/// calendar days per trading day).
-fn lookback_days(calls: &[Call]) -> u64 {
-    let bars = calls.iter().map(warmup_bars).max().unwrap_or(0).max(20);
-    ((bars as f64) * 1.5 + 10.0).clamp(30.0, 7300.0) as u64
+/// Calendar days of history the indicators need. Close enough for comparing
+/// with thresholds; running totals (OBV, ...) get their minimum.
+fn lookback_days(table: &str, calls: &[Call]) -> u64 {
+    let bars = calls
+        .iter()
+        .map(|c| warmup::settled_bars(c, warmup::SCREEN).unwrap_or(0).max(warmup_bars(c)))
+        .max()
+        .unwrap_or(0)
+        .max(20);
+    let days = warmup::calendar_days(table, bars).unwrap_or(bars as u64 * 3 / 2 + 10);
+    days.clamp(30, 7300)
 }
 
 /// Build the screen's SQL for `date`, validating every expression against the
@@ -410,7 +451,7 @@ pub fn screen_sql(req: &ScreenRequest, date: NaiveDate, columns: &[String]) -> R
         .collect::<Result<_, _>>()
         .map_err(|e| anyhow::anyhow!("{e}"))?;
     let ind_cols: Vec<String> = calls.iter().map(|c| c.column_name()).collect();
-    let from = date - Days::new(lookback_days(&calls));
+    let from = date - Days::new(lookback_days(&req.table, &calls));
     let outer_cols: Vec<String> = ["ticker", "close", "volume"]
         .iter()
         .map(|c| c.to_string())
@@ -449,9 +490,13 @@ pub async fn screen(engine: &Engine, req: &ScreenRequest) -> Result<(ScreenSql, 
         engine.columns(&req.table).await?.into_iter().map(|(n, _)| n).collect();
     let mut s = screen_sql(req, date, &columns)?;
     if !s.indicator_columns.is_empty() {
-        let first =
-            date_scalar(engine, &format!("SELECT min(date) FROM {}", quote_ident(&req.table)))
-                .await?;
+        let first = match engine.days(&req.table).first() {
+            Some(d) => Some(*d),
+            None => {
+                let t = quote_ident(&req.table);
+                date_scalar(engine, &format!("SELECT min(date) FROM {t}")).await?
+            }
+        };
         if let Some(first) = first.filter(|f| *f > s.history_from) {
             s.warnings.push(format!(
                 "indicators want history from {} but `{}` starts {first}: long-period \
@@ -486,7 +531,9 @@ mod tests {
         assert_eq!(s, r#""volume" > 1e6 AND "close" > 1e-2"#);
         assert!(translate("close > 1e", &c, &mut calls).is_err());
         // tokens are space-separated: no input forms an SQL comment
-        let s = translate("/*(*/ close > 0 ) OR ( close > 0 /*)*/", &c, &mut calls).unwrap();
+        let tricky = "/*(*/ close > 0 ) OR ( close > 0 /*)*/";
+        let s = translate_tokens(tricky, &c, &mut calls).unwrap();
+        assert!(translate(tricky, &c, &mut calls).is_err());
         assert!(!s.contains("/*") && !s.contains("*/"), "{s}");
         assert_eq!(translate("close--1", &c, &mut calls).unwrap(), r#""close" - - 1"#);
         assert_eq!(translate("close>=1", &c, &mut calls).unwrap(), r#""close" >= 1"#);

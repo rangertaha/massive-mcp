@@ -4,8 +4,10 @@ use anyhow::Result;
 use massive_core::{Config, Engine};
 use rmcp::handler::server::router::prompt::PromptRouter;
 use rmcp::handler::server::router::tool::ToolRouter;
+use rmcp::handler::server::tool::ToolCallContext;
 use rmcp::model::{
-    Implementation, ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
+    CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
+    ListResourceTemplatesResult, ListResourcesResult, PaginatedRequestParams,
     ReadResourceRequestParams, ReadResourceResponse, ReadResourceResult, Resource,
     ResourceContents, ResourceTemplate, ServerCapabilities, ServerConfig,
 };
@@ -52,6 +54,8 @@ impl MassiveServer {
             tool_router: Self::data_router()
                 + Self::indicators_router()
                 + Self::insights_router()
+                + Self::reference_router()
+                + Self::models_router()
                 + Self::sync_router()
                 + Self::export_router()
                 + Self::live_router()
@@ -114,6 +118,24 @@ impl MassiveServer {
 #[tool_handler(router = self.tool_router)]
 #[prompt_handler(router = self.prompt_router)]
 impl ServerHandler for MassiveServer {
+    /// Fits the arguments to the tool's schema first (see [`crate::args`]).
+    async fn call_tool(
+        &self,
+        mut request: CallToolRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        if let Some(tool) = self.tool_router.get(&request.name) {
+            let args = request.arguments.take().unwrap_or_default();
+            match crate::args::fit(&tool.input_schema, args) {
+                Ok(a) => request.arguments = Some(a),
+                Err(e) => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text(e)]).into());
+                }
+            }
+        }
+        self.tool_router.call(ToolCallContext::new(self, request, context)).await
+    }
+
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(
             ServerCapabilities::builder()
@@ -157,6 +179,14 @@ impl ServerHandler for MassiveServer {
             Resource::new(context::URI_INDICATORS, "indicators")
                 .with_description("All indicator SQL functions with signatures")
                 .with_mime_type(md),
+            Resource::new(context::URI_FUNCTIONS, "functions")
+                .with_description(
+                    "SQL functions for statistics, matrices, calculus, probability, text and models",
+                )
+                .with_mime_type(md),
+            Resource::new(context::URI_RECIPES, "recipes")
+                .with_description("Complete, tested queries for common analyses")
+                .with_mime_type(md),
             Resource::new(context::URI_ACCESS, "access")
                 .with_description(
                     "Which datasets and date ranges the user's Massive plan includes (cached probe)",
@@ -175,6 +205,8 @@ impl ServerHandler for MassiveServer {
             context::URI_GUIDE => context::guide(),
             context::URI_SCHEMA => context::schema(&self.engine().await.map_err(internal)?).await,
             context::URI_INDICATORS => context::indicators_catalog(),
+            context::URI_FUNCTIONS => massive_core::ml::functions_markdown(),
+            context::URI_RECIPES => context::RECIPES.to_string(),
             context::URI_ACCESS => {
                 context::access_markdown(&self.engine().await.map_err(internal)?)
             }

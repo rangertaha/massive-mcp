@@ -48,7 +48,11 @@ impl Progress for BarProgress {
             }
             SyncEvent::FileFailed { date, error } => {
                 self.files.inc(1);
-                self.files.println(format!("failed {date}: {error}"));
+                self.files.println(massive_core::format::wrap(
+                    &format!("failed {date}: {error}"),
+                    massive_core::format::WIDTH,
+                    2,
+                ));
             }
             SyncEvent::FileStarted { .. } => {}
         }

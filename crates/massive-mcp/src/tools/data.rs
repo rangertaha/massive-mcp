@@ -74,7 +74,7 @@ pub struct QueryArgs {
     /// One read-only SQL SELECT (DataFusion dialect). Filter on `date` for speed.
     /// Indicators are window functions, e.g. `rsi(close, 14) OVER (PARTITION BY ticker ORDER BY window_start)`.
     pub sql: String,
-    /// Max rows returned inline (default and upper limit from config, usually 1000).
+    /// Max rows returned inline (default and upper limit from config, usually 200).
     pub max_rows: Option<usize>,
     /// Return one aggregate row instead: `rows` plus per-column min/max/mean
     /// (and last value when there is a `window_start` column) over ALL rows.
@@ -100,10 +100,12 @@ pub struct QueryOutput {
 pub struct GetBarsArgs {
     /// Aggregate table: e.g. `stocks_day`, `stocks_minute`, `options_day`, `crypto_minute`.
     pub table: String,
-    /// Tickers to include (empty = all; be careful with large tables).
+    /// Tickers, e.g. `["AAPL", "MSFT"]`; `BTC-USD` works in crypto tables. Empty = all
+    /// (slow and large: prefer `screen` or `market_overview`).
     #[serde(default)]
     pub tickers: Vec<String>,
-    /// Inclusive start date YYYY-MM-DD (indicators still warm up on earlier data).
+    /// First day: YYYY-MM-DD, or an age such as `30d`, `6m`, `1y`. Indicators still warm up
+    /// on earlier data. Without `from` and `to` you get the most recent bars that fit.
     pub from: Option<String>,
     /// Inclusive end date YYYY-MM-DD.
     pub to: Option<String>,
@@ -140,7 +142,7 @@ impl MassiveServer {
     )]
     async fn list_datasets(&self) -> Result<Json<ListDatasetsOutput>, String> {
         let engine = self.engine().await?;
-        let tables = engine.tables().await.map_err(|e| format!("{e:#}"))?;
+        let tables = engine.tables().await.map_err(|e| massive_core::errors::message(&e))?;
         let unavailable: Vec<UnavailableTable> = engine
             .broken_tables()
             .iter()
@@ -204,15 +206,21 @@ impl MassiveServer {
                 engine.table_names().join(", ")
             ));
         }
-        let cols = engine.columns(&a.table).await.map_err(|e| format!("{e:#}"))?;
+        let cols = engine.columns(&a.table).await.map_err(|e| massive_core::errors::message(&e))?;
         let n = a.sample_rows.unwrap_or(5).min(50);
         let t = quote_ident(&a.table);
-        let sql = format!("SELECT * FROM {t} WHERE date = (SELECT max(date) FROM {t}) LIMIT {n}");
-        let r = engine.query(&sql, n.max(1)).await.map_err(|e| format!("{e:#}"))?;
+        // the latest day from the manifest: a subquery would list every file
+        let day = match engine.days(&a.table).last() {
+            Some(d) => format!("DATE '{d}'"),
+            None => format!("(SELECT max(date) FROM {t})"),
+        };
+        let sql = format!("SELECT * FROM {t} WHERE date = {day} LIMIT {n}");
+        let r =
+            engine.query(&sql, n.max(1)).await.map_err(|e| massive_core::errors::message(&e))?;
         let out = DescribeTableOutput {
             table: a.table,
             columns: cols.into_iter().map(|(name, data_type)| Column { name, data_type }).collect(),
-            sample: Table::from_result(&r).map_err(|e| format!("{e:#}"))?,
+            sample: Table::from_result(&r).map_err(|e| massive_core::errors::message(&e))?,
         };
         let types: Vec<String> =
             out.columns.iter().map(|c| format!("{}: {}", c.name, c.data_type)).collect();
@@ -223,8 +231,9 @@ impl MassiveServer {
     #[tool(
         annotations(title = "Run SQL", read_only_hint = true, open_world_hint = false),
 
-        description = "Run read-only DataFusion SQL over the lake. Text output is CSV. Indicators are \
-        window functions (see massive://guide, list_indicators). Results are capped (max_rows); \
+        description = "Run read-only DataFusion SQL over the lake. Text output is CSV. Always filter \
+        on `date`, e.g. `SELECT ticker, close FROM stocks_day WHERE ticker = 'AAPL' AND date >= DATE \
+        '2026-01-01' ORDER BY date`. Indicators are window functions (see the guide tool). Results are capped (max_rows); \
         set `summary` for per-column min/max/mean/last over ALL rows, or `export` to write the \
         full result to a file.",
         output_schema = schema_for_output::<QueryOutput>()
@@ -236,7 +245,7 @@ impl MassiveServer {
                 .file_name()
                 .ok_or_else(|| "invalid export file name".to_string())?;
             let path = engine.lake().exports_dir().join(file);
-            engine.export(&a.sql, &path).await.map_err(|e| format!("{e:#}"))?;
+            engine.export(&a.sql, &path).await.map_err(|e| massive_core::errors::message(&e))?;
             let out = QueryOutput {
                 mode: "export".into(),
                 result: None,
@@ -253,8 +262,8 @@ impl MassiveServer {
         } else {
             ("rows", a.sql.clone())
         };
-        let r = engine.query(&sql, max).await.map_err(|e| format!("{e:#}"))?;
-        let table = Table::from_result(&r).map_err(|e| format!("{e:#}"))?;
+        let r = engine.query(&sql, max).await.map_err(|e| massive_core::errors::message(&e))?;
+        let table = Table::from_result(&r).map_err(|e| massive_core::errors::message(&e))?;
         let summary = format!("{mode}: {}", table_summary(&table));
         let next_steps = truncated_steps(&table);
         let out =
@@ -281,17 +290,20 @@ impl MassiveServer {
         q.to = a.to.as_deref().map(|s| parse_date("to", s)).transpose()?;
         q.indicators = specs_to_calls(&a.indicators)?;
         q.ohlcv = a.ohlcv.unwrap_or(true);
-        let bars_sql = q.to_sql().map_err(|e| format!("{e:#}"))?;
         let summary_mode = a.summary.unwrap_or(false);
+        let max = self.row_cap(a.max_rows);
+        // the newest bars that fit, not the oldest
+        let days = if a.table.contains("minute") { 1 } else { max / q.tickers.len().max(1) };
+        let recent = !summary_mode && q.default_to_recent(&engine, days.max(1));
+        let bars_sql = q.to_sql().map_err(|e| massive_core::errors::message(&e))?;
         let sql = if summary_mode {
             let fields = result_fields(&engine, &bars_sql).await?;
             summary_sql(&bars_sql, &fields, Some("ticker"), Some("window_start"))
         } else {
             bars_sql
         };
-        let max = self.row_cap(a.max_rows);
-        let r = engine.query(&sql, max).await.map_err(|e| format!("{e:#}"))?;
-        let table = Table::from_result(&r).map_err(|e| format!("{e:#}"))?;
+        let r = engine.query(&sql, max).await.map_err(|e| massive_core::errors::message(&e))?;
+        let table = Table::from_result(&r).map_err(|e| massive_core::errors::message(&e))?;
         let mode = if summary_mode { "summary" } else { "rows" };
         // The SQL is in structuredContent; echo it in text only for raw rows
         // (where an agent may want to adapt it), not in the compact summary.
@@ -301,12 +313,26 @@ impl MassiveServer {
             format!("rows: {}\nsql: {sql}", table_summary(&table))
         };
         let mut next_steps = truncated_steps(&table);
+        if let (true, Some(from)) = (recent, q.from) {
+            next_steps.push(format!(
+                "No dates given: showing the latest days, from {from}. Set `from` for more \
+                 history, with `summary: true` if it is long."
+            ));
+        }
         if table.row_count == 0 {
-            next_steps.push(
-                "No bars: check the tickers and dates with describe_table or find_gaps \
-                 (the days may not be downloaded)."
-                    .to_string(),
-            );
+            let days = engine.days(&a.table);
+            let covers = match (days.first(), days.last()) {
+                (Some(x), Some(y)) => format!("`{}` covers {x} to {y}", a.table),
+                _ => format!("`{}` has no data", a.table),
+            };
+            next_steps.push(format!(
+                "No bars. {covers}. Check the symbol with find_tickers and the dates with \
+                 find_gaps."
+            ));
+        }
+        let mut text = text;
+        for n in &next_steps {
+            text.push_str(&format!("\nnote: {n}"));
         }
         let out = GetBarsOutput { mode: mode.into(), sql, result: table, next_steps };
         compact_result(&out, &text, Some(&out.result))
@@ -329,6 +355,6 @@ async fn result_fields(
     engine: &massive_core::Engine,
     sql: &str,
 ) -> Result<Vec<(String, massive_core::datafusion::arrow::datatypes::DataType)>, String> {
-    let df = engine.dataframe(sql).await.map_err(|e| format!("{e:#}"))?;
+    let df = engine.dataframe(sql).await.map_err(|e| massive_core::errors::message(&e))?;
     Ok(df.schema().fields().iter().map(|f| (f.name().clone(), f.data_type().clone())).collect())
 }

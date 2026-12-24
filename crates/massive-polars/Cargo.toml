@@ -1,0 +1,41 @@
+[package]
+name = "massive-polars"
+description = "Use the massive lake with Polars: query results as DataFrames, and Polars SQL"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+massive-core.workspace = true
+tokio.workspace = true
+# No csv, parquet, ipc or json feature: with them, Polars SQL could read any
+# file on the computer (`read_csv(...)`).
+polars = { version = "0.55", default-features = false, features = [
+    "abs",
+    "cov",
+    "cum_agg",
+    "diff",
+    "dtype-full",
+    "ewma",
+    "fmt",
+    "ipc_streaming",
+    "is_in",
+    "lazy",
+    "log",
+    "moment",
+    "pct_change",
+    "pivot",
+    "rank",
+    "rolling_window",
+    "round_series",
+    "sql",
+    "strings",
+    "temporal",
+    "timezones",
+    "trigonometry",
+] }
+
+[dev-dependencies]
+tempfile.workspace = true

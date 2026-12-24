@@ -10,7 +10,7 @@ BIN        := target/release/massive
 API_CRATES := -p massive-core -p massive-ta -p massive-mcp
 
 .DEFAULT_GOAL := help
-.PHONY: help build release install run mcp \
+.PHONY: e2e-analysis help build release install run mcp \
         test test-ta test-core test-cli e2e bench check ci \
         fmt fmt-check lint \
         docs docs-serve api-docs catalog cli-docs \
@@ -57,6 +57,9 @@ test-cli: ## CLI and MCP tests that need no market data
 e2e: ## End-to-end tests on REAL Massive data with your credentials (~100 MB)
 	scripts/e2e.sh
 
+e2e-analysis: release ## Analysis tests on your configured lake (read-only)
+	MASSIVE_E2E_BIN=$(abspath $(BIN)) $(CARGO) test -p massive-cli --locked --test analysis_e2e -- --ignored --nocapture --test-threads 3
+
 bench: ## Parse-throughput benchmark of the streaming converter
 	$(CARGO) test --release -p massive-core bench_parallel -- --ignored --nocapture
 
@@ -94,7 +97,7 @@ cli-docs: release ## Regenerate the CLI reference page from `--help`
 	  echo "# CLI reference"; echo; \
 	  echo "<!-- Captured from \`massive --help\` / \`massive <command> --help\`. Regenerate with \`make cli-docs\`. -->"; \
 	  echo; echo "## massive"; echo; echo '```text'; $(BIN) --help; echo '```'; \
-	  for c in config datasets sync backfill query bars indicators market screen analyze doctor verify prune backup restore storage mcp "config set" "storage move" "storage push" export live "live run" "live install-service"; do \
+	  for c in config datasets sync backfill query polars bars tickers functions model "model train" "model list" "model show" "model predict" "model delete" indicators market screen analyze doctor verify prune backup restore storage mcp "config set" "storage use" "storage move" "storage push" export live "live run" "live install-service"; do \
 	    echo; echo "## massive $$c"; echo; echo '```text'; $(BIN) $$c --help; echo '```'; \
 	  done; \
 	} > $(BOOK_DIR)/src/reference/cli.md

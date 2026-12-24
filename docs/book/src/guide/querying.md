@@ -1,7 +1,7 @@
 # Querying with SQL
 
 ```sh
-massive query "<SQL>" [-f table|csv|json] [-l LIMIT] [-o out.parquet|out.csv|out.json]
+massive query "<SQL>" [-f table|csv|json|arrow] [-l LIMIT] [-o out.parquet|out.csv|out.json]
 massive query - < query.sql
 ```
 
@@ -55,7 +55,8 @@ ORDER BY date, ticker;
 
 ## Output
 
-- `-f table` (default), `-f csv`, `-f json` (one object per line).
+- `-f table` (default), `-f csv`, `-f json` (one object per line), `-f arrow`
+  (binary, for [Polars and Python](polars.md)).
 - `-l N` limits printed rows (default 100; `0` = all).
 - `-o file.parquet|csv|json` writes the full result to a file.
 

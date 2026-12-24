@@ -17,7 +17,8 @@
 //! Add a group by writing a `#[tool_router(router = x_router)] impl MassiveServer`
 //! block in a new module and adding `Self::x_router()` in [`server::MassiveServer::new`].
 
-pub mod context;
+pub mod args;
+mod context;
 pub mod jobs;
 pub mod prompts;
 pub mod server;

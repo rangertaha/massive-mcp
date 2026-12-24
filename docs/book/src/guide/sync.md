@@ -11,6 +11,8 @@ massive sync <dataset> --from YYYY-MM-DD [--to YYYY-MM-DD] [--dry-run] [--force]
 - `--dry-run` prints how many files and bytes would be fetched.
 - Downloads above 10 GiB ask for confirmation unless `-y` is given.
 - `--force` re-downloads days you already have.
+- `tickers`, `splits`, `dividends` and most [financial and Benzinga tables](datasets.md#financials-benzinga-and-etf-global)
+  take no dates: a sync replaces the whole table.
 
 ## backfill
 

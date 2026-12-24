@@ -16,6 +16,15 @@ pub const NAN: f64 = f64::NAN;
 /// allocations so no parameter can abort the process (e.g. `alma(close, 1e15)`).
 pub const MAX_PERIOD: usize = 1_000_000;
 
+/// Largest absolute value of a parameter. Some indicators cast parameters to
+/// integers, so all are bounded; `divisor` only scales volume and is never cast.
+pub fn param_limit(name: &str) -> f64 {
+    match name {
+        "divisor" => 1e15,
+        _ => MAX_PERIOD as f64,
+    }
+}
+
 pub fn period(p: f64) -> usize {
     if p.is_finite() && p >= 1.0 {
         (p as usize).min(MAX_PERIOD)

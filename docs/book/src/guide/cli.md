@@ -101,7 +101,7 @@ For anything else, write SQL: `massive query - < screens/oversold.sql`.
 
 ```sh
 massive analyze AAPL MSFT NVDA --from 2025-01-01
-massive analyze X:BTCUSD X:ETHUSD -t crypto_day --periods-per-year 365 --benchmark none
+massive analyze X:BTC-USD X:ETH-USD -t crypto_day --periods-per-year 365 --benchmark none
 massive analyze AAPL --json       # every statistic, machine-readable
 ```
 
@@ -146,7 +146,7 @@ massive indicators supertrend           # inputs, params, outputs, SQL
 ```sh
 massive verify            # fast: every recorded day has its files
 massive verify --deep     # also read every Parquet footer and compare row counts
-massive verify --repair   # re-download whatever is missing or damaged
+massive verify --repair   # re-download missing or damaged days, delete leftover uploads
 ```
 
 `verify` reports days that are in the manifest without files, unreadable

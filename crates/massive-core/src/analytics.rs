@@ -1,8 +1,9 @@
 //! Typed analytics that compile to SQL (used by the CLI and MCP tools).
 //!
 //! [`BarsQuery`] = OHLCV bars + any number of indicator calls built with
-//! [`massive_ta::builder`]. Indicators warm up on all history in the table up to
-//! `to`; `from` only trims the rows returned.
+//! [`massive_ta::builder`]. With `from`, enough earlier history is read for the
+//! indicators to give their full-history values (see [`crate::warmup`]), then
+//! trimmed from the result.
 
 use anyhow::{bail, Result};
 use chrono::NaiveDate;
@@ -50,7 +51,39 @@ impl BarsQuery {
         Ok(self)
     }
 
+    /// Without dates, start at the latest `days` days of the table, so the
+    /// newest bars are shown rather than the oldest. Returns whether it did.
+    pub fn default_to_recent(&mut self, engine: &crate::Engine, days: usize) -> bool {
+        if self.from.is_some() || self.to.is_some() || days == 0 {
+            return false;
+        }
+        let all = engine.days(&self.table);
+        if all.len() <= days {
+            return false;
+        }
+        self.from = Some(all[all.len() - days]);
+        true
+    }
+
+    /// First day to read: `from`, less the history the indicators need.
+    /// `None` = everything (no `from`, or an indicator such as OBV that
+    /// depends on the whole series).
+    pub fn history_from(&self) -> Option<NaiveDate> {
+        let from = self.from?;
+        let mut days = 0;
+        for c in &self.indicators {
+            let bars = crate::warmup::settled_bars(c, crate::warmup::EXACT)?;
+            days = days.max(crate::warmup::calendar_days(&self.table, bars)?);
+        }
+        from.checked_sub_days(chrono::Days::new(days))
+    }
+
     pub fn to_sql(&self) -> Result<String> {
+        if let (Some(a), Some(b)) = (self.from, self.to) {
+            if a > b {
+                bail!("the first day ({a}) is after the last day ({b})");
+            }
+        }
         if !builder::is_ident(&self.table) {
             bail!("invalid table name `{}`", self.table);
         }
@@ -76,8 +109,15 @@ impl BarsQuery {
         }
         let mut inner_where = vec![];
         if !self.tickers.is_empty() {
-            let list: Vec<String> = self.tickers.iter().map(|t| sql_str(t)).collect();
+            let names = crate::input::tickers(&self.table, &self.tickers);
+            if names.is_empty() {
+                bail!("no ticker given");
+            }
+            let list: Vec<String> = names.iter().map(|t| sql_str(t)).collect();
             inner_where.push(format!("ticker IN ({})", list.join(", ")));
+        }
+        if let Some(d) = self.history_from() {
+            inner_where.push(format!("date >= DATE '{d}'"));
         }
         if let Some(t) = self.to {
             inner_where.push(format!("date <= DATE '{t}'"));
@@ -223,6 +263,14 @@ mod tests {
             "sma(close, 20) OVER (PARTITION BY ticker ORDER BY window_start) AS \"sma_20\""
         ));
         assert!(sql.contains("bbands_upper(close)") && sql.contains("bbands_lower(close)"));
+        // 20-bar windows: weeks of history before `from`, not all of it
+        let start = q.history_from().unwrap();
+        assert!(sql.contains(&format!("date >= DATE '{start}'")), "{sql}");
+        assert!((20..=90).contains(&(q.from.unwrap() - start).num_days()), "{start}");
+        let with = |s: &str| q.clone().with_compact(&[s.into()]).unwrap().history_from();
+        assert_eq!(with("obv(close, volume)"), None, "needs the whole series");
+        let plain = BarsQuery { indicators: vec![], ..q.clone() };
+        assert_eq!(plain.history_from(), q.from);
         assert!(BarsQuery { table: "x; drop".into(), ..q.clone() }.to_sql().is_err());
 
         let dup = BarsQuery::new("stocks_day")

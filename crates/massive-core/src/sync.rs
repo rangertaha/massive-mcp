@@ -91,7 +91,7 @@ pub struct Syncer {
     part_rows: usize,
     /// Set to stop in-flight conversions (see [`Syncer::cancel_handle`]).
     cancel: Arc<AtomicBool>,
-    /// REST client for datasets without flat files (news).
+    /// REST client for datasets without flat files (news, tickers).
     rest: Option<crate::news::Rest>,
 }
 
@@ -144,6 +144,9 @@ impl Syncer {
     pub async fn plan(&self, req: &SyncRequest) -> Result<SyncPlan> {
         if crate::news::is_rest(&req.dataset.prefix) {
             return self.plan_rest(req);
+        }
+        if crate::tickers::is_snapshot(&req.dataset.prefix) {
+            return self.plan_snapshot(req, Utc::now().date_naive());
         }
         let mut remote = self.ff.list_range(&req.dataset.prefix, req.from, req.to).await?;
         // Skip what the plan can't read (known from a cached access probe).
@@ -236,6 +239,76 @@ impl Syncer {
         })
     }
 
+    /// Plan for a snapshot dataset: today's, unless already fetched. There is
+    /// no history, so the requested range is ignored.
+    fn plan_snapshot(&self, req: &SyncRequest, today: NaiveDate) -> Result<SyncPlan> {
+        let manifest = self.lake.load_manifest()?;
+        let fetch = req.force || manifest.get(&req.dataset.table, today).is_none();
+        let file = RemoteFile {
+            key: format!("{}/{today}", req.dataset.prefix),
+            date: today,
+            size: 0,
+            etag: None,
+        };
+        Ok(SyncPlan {
+            table: req.dataset.table.clone(),
+            prefix: req.dataset.prefix.clone(),
+            from: today,
+            to: today,
+            files_to_fetch: fetch as usize,
+            files_up_to_date: !fetch as usize,
+            download_bytes: 0,
+            files: if fetch { vec![file] } else { vec![] },
+            outside_plan: 0,
+            access_note: None,
+            remote_dates: vec![today],
+        })
+    }
+
+    /// Fetch today's snapshot and replace the table with it.
+    async fn sync_snapshot(
+        &self,
+        ds: &Dataset,
+        file: &RemoteFile,
+        staging: &std::path::Path,
+        progress: &dyn Progress,
+    ) -> Result<ManifestEntry> {
+        let rest = self.rest.as_ref().context("no REST client configured")?;
+        if let Some(t) = crate::rest_tables::find(&ds.prefix) {
+            return self.sync_rest_table(t, rest, ds, file, staging, progress).await;
+        }
+        let (rows, bytes) =
+            crate::tickers::fetch(rest, &|n| progress.event(SyncEvent::BytesDownloaded(n))).await?;
+        anyhow::ensure!(!self.cancel.load(AtomicOrdering::Relaxed), "cancelled");
+        let (lake, ds, date, staging) =
+            (self.lake.clone(), ds.clone(), file.date, staging.to_path_buf());
+        tokio::task::spawn_blocking(move || {
+            crate::tickers::commit(&lake, &ds, date, rows, bytes, &staging)
+        })
+        .await
+        .context("tickers commit panicked")?
+    }
+
+    /// Fetch and commit a snapshot or a day of a table in [`crate::rest_tables`].
+    async fn sync_rest_table(
+        &self,
+        table: &'static crate::rest_tables::Table,
+        rest: &crate::news::Rest,
+        ds: &Dataset,
+        file: &RemoteFile,
+        staging: &std::path::Path,
+        progress: &dyn Progress,
+    ) -> Result<ManifestEntry> {
+        let on_bytes = |n| progress.event(SyncEvent::BytesDownloaded(n));
+        let (batch, bytes) = table.fetch(rest, file.date, &on_bytes).await?;
+        anyhow::ensure!(!self.cancel.load(AtomicOrdering::Relaxed), "cancelled");
+        let (lake, ds, date, staging) =
+            (self.lake.clone(), ds.clone(), file.date, staging.to_path_buf());
+        tokio::task::spawn_blocking(move || table.commit(&lake, &ds, date, &batch, bytes, &staging))
+            .await
+            .context("commit panicked")?
+    }
+
     /// Fetch and commit one day of a REST dataset.
     async fn sync_rest_day(
         &self,
@@ -245,6 +318,9 @@ impl Syncer {
         progress: &dyn Progress,
     ) -> Result<ManifestEntry> {
         let rest = self.rest.as_ref().context("no REST client configured")?;
+        if let Some(t) = crate::rest_tables::find(&ds.prefix) {
+            return self.sync_rest_table(t, rest, ds, file, staging, progress).await;
+        }
         let (articles, bytes) =
             rest.day(file.date, &|n| progress.event(SyncEvent::BytesDownloaded(n))).await?;
         anyhow::ensure!(!self.cancel.load(AtomicOrdering::Relaxed), "cancelled");
@@ -335,6 +411,8 @@ impl Syncer {
         let staging = crate::lake::unique_tmp(&tmp.join(format!("{}", file.date)));
         let result = if crate::news::is_rest(&ds.prefix) {
             self.sync_rest_day(ds, file, &staging, progress).await
+        } else if crate::tickers::is_snapshot(&ds.prefix) {
+            self.sync_snapshot(ds, file, &staging, progress).await
         } else {
             self.stream_and_convert(ds, file, &staging, cpu, progress).await
         };
@@ -584,6 +662,27 @@ mod tests {
         assert!(summarize_error(&e).starts_with("access denied (HTTP 403)"));
         let e = anyhow::anyhow!("disk full: Error performing write");
         assert_eq!(summarize_error(&e), "disk full");
+    }
+
+    #[test]
+    fn tickers_are_fetched_once_a_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let lake = Lake::new(dir.path());
+        let store = Arc::new(object_store::memory::InMemory::new());
+        let syncer = Syncer::with_parts(FlatFiles::from_store(store), lake.clone(), 1, 1);
+        let ds = crate::catalog::resolve("tickers").unwrap();
+        let day = |d| NaiveDate::from_ymd_opt(2026, 12, d).unwrap();
+        // the requested range doesn't matter: there is only a current snapshot
+        let mut req = SyncRequest { dataset: ds.clone(), from: day(1), to: day(5), force: false };
+        assert_eq!(syncer.plan_snapshot(&req, day(20)).unwrap().missing_dates(), [day(20)]);
+
+        let row = crate::tickers::Ticker { ticker: "AAPL".into(), ..Default::default() };
+        crate::tickers::commit(&lake, &ds, day(20), vec![row], 1, &dir.path().join("s")).unwrap();
+        let plan = syncer.plan_snapshot(&req, day(20)).unwrap();
+        assert_eq!((plan.files_to_fetch, plan.files_up_to_date), (0, 1));
+        assert_eq!(syncer.plan_snapshot(&req, day(21)).unwrap().files_to_fetch, 1);
+        req.force = true;
+        assert_eq!(syncer.plan_snapshot(&req, day(20)).unwrap().files_to_fetch, 1);
     }
 
     #[tokio::test]

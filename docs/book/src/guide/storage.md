@@ -8,7 +8,17 @@ massive storage show            # data dir, availability, files, size
 
 Default: `~/.local/share/massive` (Linux), `~/Library/Application Support/massive`
 (macOS), `%LOCALAPPDATA%\massive` (Windows). Override with `data_dir` in the
-config, `MASSIVE_DATA_DIR`, or `--data-dir`.
+config, `MASSIVE_DATA_DIR`, or `--data-dir`. The last two also override a
+configured `storage.url`.
+
+```sh
+massive storage use /mnt/usb/market-data     # switch to a lake on a drive
+massive storage use gs://my-bucket/massive   # ... or in a bucket
+```
+
+`use` checks that the target holds a lake (or is empty, to start one) and
+prints where the previous one was. It copies nothing. Restart the MCP client
+and `massive live` afterwards: running processes keep the old lake.
 
 ## Cloud storage (GCS, S3, Azure)
 
@@ -44,7 +54,10 @@ massive doctor                                # checks reads, writes and conditi
 `--no-switch` it only copies.
 
 The local data dir is still used for download staging, exports and caches,
-so it needs free space for the largest day you sync.
+so it needs free space for the largest day you sync. Small files, Parquet
+footers and the manifest are cached there, up to `storage.cache_mb`
+(default 4096, 0 = off), so repeated queries make few requests. Only files that
+never change are cached, so the cache is never out of date.
 
 ### How it stays consistent
 
@@ -63,8 +76,9 @@ changes through the manifest:
   later by the next sync or prune. Uploads that were never committed are
   deleted after a day.
 
-`backup`, `restore` and `storage move` work on local lakes only. To back up a
-bucket, use your provider's object versioning or replication.
+`backup`, `restore` and `storage move` work on local lakes only. To copy a
+bucket to a drive, use `massive export`; to protect the bucket itself, use your
+provider's object versioning or replication.
 
 ## Moving the lake (e.g. to an external drive)
 
@@ -97,6 +111,20 @@ Spark or pandas, or by massive itself:
 ```sh
 massive --data-dir /mnt/usb/market-data query "SELECT count(*) FROM stocks_day"
 ```
+
+To keep working from the copy, switch to it:
+
+```sh
+massive export /mnt/usb/market-data --use        # copy, then switch
+massive storage use /mnt/usb/market-data         # or switch later
+```
+
+The drive is then the lake: queries, `sync`, `backfill` and the MCP server
+read and write there. Changes made on it are not copied back to the original.
+If the drive isn't mounted, commands stop with an error.
+
+Before copying, `export` compares the size with the free space and refuses if
+it doesn't fit. `--dry-run` lists the size of every table.
 
 Running it again only copies days that are new or changed, so it also works
 as an incremental copy. Each day is staged and moved into place in one step,

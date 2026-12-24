@@ -20,6 +20,7 @@ configuration (secrets masked) and the files it came from.
 | `download.rest_rps` | `5.0` | REST requests per second |
 | `download.retries` | `5` | Consecutive failures before a file gives up |
 | `query.memory_limit_mb` | `4096` | DataFusion memory pool (0 = unbounded) |
+| `storage.cache_mb` | `4096` | Disk cache for a bucket lake's small files and footers, in MiB (0 = off) |
 | `query.timeout_secs` | `60` | Query timeout (exports get 10×) |
 | `query.max_rows` | `200` | Max rows an MCP tool returns inline |
 | `mcp.allow_sync` | `true` | Let agents start downloads |

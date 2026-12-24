@@ -43,6 +43,10 @@ pub struct ExportPlan {
     pub bytes: u64,
     /// Days already in the target from the same source.
     pub up_to_date: usize,
+    /// What to copy per table: (table, days, bytes), largest first.
+    pub per_table: Vec<(String, usize, u64)>,
+    /// Free space where the target is, if known.
+    pub free_bytes: Option<u64>,
     #[serde(skip)]
     work: Vec<(String, NaiveDate, ManifestEntry)>,
 }
@@ -77,6 +81,20 @@ fn check_target(lake: &Lake, dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Free bytes on the drive holding `dir`, if known.
+pub fn free_space(dir: &std::path::Path) -> Option<u64> {
+    fs4::available_space(dir).ok()
+}
+
+impl ExportPlan {
+    /// Bytes missing on the target drive (0 = it fits). Keeps 1 GiB free, or
+    /// 1% if that is less.
+    pub fn short_by(&self) -> u64 {
+        let reserve = (self.bytes / 100).min(1 << 30);
+        self.free_bytes.map_or(0, |free| (self.bytes + reserve).saturating_sub(free))
+    }
+}
+
 /// What [`export`] would copy. Read-only.
 pub fn plan(lake: &Lake, req: &ExportRequest) -> Result<ExportPlan> {
     check_target(lake, &req.dir)?;
@@ -95,6 +113,7 @@ pub fn plan(lake: &Lake, req: &ExportRequest) -> Result<ExportPlan> {
             continue;
         }
         p.tables.push(table.clone());
+        let before = (p.days, p.bytes);
         for (date, e) in days {
             if req.from.is_some_and(|f| *date < f) || req.to.is_some_and(|t| *date > t) {
                 continue;
@@ -107,7 +126,12 @@ pub fn plan(lake: &Lake, req: &ExportRequest) -> Result<ExportPlan> {
                 p.work.push((table.clone(), *date, e.clone()));
             }
         }
+        if p.days > before.0 {
+            p.per_table.push((table.clone(), p.days - before.0, p.bytes - before.1));
+        }
     }
+    p.per_table.sort_by_key(|t| std::cmp::Reverse(t.2));
+    p.free_bytes = free_space(&req.dir);
     Ok(p)
 }
 
@@ -122,7 +146,28 @@ pub fn export(
     cancel: &AtomicBool,
 ) -> Result<ExportReport> {
     check_target(lake, &req.dir)?;
+    let gib = |b: u64| b as f64 / (1u64 << 30) as f64;
+    anyhow::ensure!(
+        plan.short_by() == 0,
+        "not enough space in {}: {:.1} GiB to copy, {:.1} GiB free. Choose tables or a date \
+         range (largest: {})",
+        req.dir.display(),
+        gib(plan.bytes),
+        gib(plan.free_bytes.unwrap_or(0)),
+        plan.per_table
+            .iter()
+            .take(3)
+            .map(|(t, _, b)| format!("{t} {:.1} GiB", gib(*b)))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
     let dst = Lake::new(&req.dir);
+    // what the Massive plan can read: `backfill` on the copy skips the rest
+    if crate::access::load(&dst).is_none() {
+        if let Some(a) = crate::access::load(lake) {
+            let _ = crate::access::save(&dst, &a);
+        }
+    }
     for t in &plan.tables {
         if let Some(meta) = lake.read_table_meta(t)? {
             dst.save_table_meta(t, &meta)?;
@@ -257,6 +302,10 @@ mod tests {
         assert!(dst.has_partition("t", d(2)) && dst.has_partition("t", d(4)));
         assert!(!dst.has_partition("t", d(1)) && !dst.has_partition("t", d(5)));
         assert_eq!(dst.load_manifest().unwrap().coverage("t").files, 3);
+        // too little space is noticed before anything is written
+        let full = ExportPlan { free_bytes: Some(1), ..p };
+        let err = export(&src, &req, &full, 2, &|_| {}, &no).unwrap_err().to_string();
+        assert!(err.contains("not enough space") && err.contains("largest: t"), "{err}");
         // nothing left to do the second time
         let again = plan(&src, &req).unwrap();
         assert_eq!((again.days, again.up_to_date), (0, 3));

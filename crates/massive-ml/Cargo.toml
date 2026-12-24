@@ -1,0 +1,22 @@
+[package]
+name = "massive-ml"
+description = "Linear algebra, 3D geometry, text analysis and machine learning as DataFusion SQL functions"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+chrono.workspace = true
+datafusion.workspace = true
+nalgebra.workspace = true
+rust-stemmers.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+strsim.workspace = true
+statrs.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true

@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use clap::Args;
 use massive_core::lake::Lake;
 use massive_core::sync::local_datasets;
-use massive_core::{catalog, Config, SyncRequest, Syncer};
+use massive_core::{catalog, tickers, Config, SyncRequest, Syncer};
 
 use super::{human_bytes, parse_date};
 use crate::progress::BarProgress;
@@ -58,7 +58,8 @@ pub async fn run(a: BackfillArgs, cfg: &Config) -> Result<()> {
     let mut plans = vec![];
     let mut total = 0u64;
     for (ds, first) in targets {
-        let Some(from) = a.from.or(first) else {
+        let snapshot = tickers::is_snapshot(&ds.prefix).then_some(to);
+        let Some(from) = a.from.or(first).or(snapshot) else {
             eprintln!("{}: no local data; pass --from", ds.table);
             continue;
         };
@@ -82,7 +83,7 @@ pub async fn run(a: BackfillArgs, cfg: &Config) -> Result<()> {
             println!("    ... {extra} more range(s)");
         }
         if let Some(note) = &plan.access_note {
-            println!("    note: {note}");
+            super::note(&format!("    note: {note}"));
         }
         total += plan.download_bytes;
         plans.push((ds, plan));

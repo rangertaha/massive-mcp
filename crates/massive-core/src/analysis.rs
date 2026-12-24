@@ -233,23 +233,24 @@ pub async fn analyze(engine: &Engine, req: &AnalyzeRequest) -> Result<Analysis> 
         req.periods_per_year.is_finite() && req.periods_per_year > 0.0,
         "periods_per_year must be > 0 (252 for stocks, 365 for crypto)"
     );
-    let mut tickers: Vec<String> = vec![];
-    for t in &req.tickers {
-        let t = t.trim().to_ascii_uppercase();
-        if !t.is_empty() && !tickers.contains(&t) {
-            tickers.push(t);
+    use crate::input::{candidates, split_tickers};
+    let mut wanted: Vec<Vec<String>> = vec![];
+    for t in split_tickers(&req.tickers) {
+        let c = candidates(&req.table, t);
+        if !c.is_empty() && !wanted.contains(&c) {
+            wanted.push(c);
         }
     }
-    anyhow::ensure!(!tickers.is_empty(), "give at least one ticker");
-    let benchmark =
-        req.benchmark.as_ref().map(|b| b.trim().to_ascii_uppercase()).filter(|b| !b.is_empty());
-    let mut all = tickers.clone();
-    if let Some(b) = &benchmark {
-        if !all.contains(b) {
-            all.push(b.clone());
-        }
-    }
+    anyhow::ensure!(!wanted.is_empty(), "give at least one ticker");
+    let bench_names = req.benchmark.as_ref().map(|b| candidates(&req.table, b)).unwrap_or_default();
+    let mut all: Vec<String> = wanted.iter().flatten().chain(&bench_names).cloned().collect();
+    all.sort();
+    all.dedup();
     let series = load(engine, req, &all).await?;
+    // of the names a ticker may have, the one with data
+    let pick = |c: &Vec<String>| c.iter().find(|t| series.contains_key(*t)).or(c.first()).cloned();
+    let tickers: Vec<String> = wanted.iter().filter_map(pick).collect();
+    let benchmark = pick(&bench_names);
     let mut notes = vec![];
     let bench = benchmark.as_ref().and_then(|b| series.get(b).map(returns));
     if let (Some(b), None) = (&benchmark, &bench) {
@@ -270,13 +271,21 @@ pub async fn analyze(engine: &Engine, req: &AnalyzeRequest) -> Result<Analysis> 
         }
         if !st.possible_splits.is_empty() {
             notes.push(format!(
-                "{t}: move on {} looks like a stock split; prices are unadjusted, so returns around it are distorted",
+                "{t}: move on {} looks like a stock split; prices are unadjusted, so returns around it are distorted (the `splits` table has the ratio)",
                 st.possible_splits.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(", ")
             ));
         }
         stats.push(st);
         rets.push(r);
         found.push(t.clone());
+    }
+    if stats.is_empty() {
+        let days = engine.days(&req.table);
+        let covers = match (days.first(), days.last()) {
+            (Some(a), Some(b)) => format!("it covers {a} to {b}"),
+            _ => "it is empty".into(),
+        };
+        anyhow::bail!("no data for {} in `{}`; {covers}", tickers.join(", "), req.table);
     }
     let correlation = rets
         .iter()

@@ -188,12 +188,47 @@ impl Lake {
         staging: &Path,
         table: &str,
         date: NaiveDate,
+        entry: ManifestEntry,
+    ) -> Result<ManifestEntry> {
+        // also when copied from another lake
+        let snapshot = crate::tickers::is_snapshot_entry(&entry);
+        self.commit(staging, table, date, entry, snapshot)
+    }
+
+    /// `only_day`: `date` becomes the table's only day. Cloud lakes switch
+    /// over in one step. In a local lake, a reader may see both days for the
+    /// instant between the install and the removal.
+    fn commit(
+        &self,
+        staging: &Path,
+        table: &str,
+        date: NaiveDate,
         mut entry: ManifestEntry,
+        only_day: bool,
     ) -> Result<ManifestEntry> {
         let Some(remote) = &self.remote else {
             self.install_partition(staging, table, date)?;
             entry.files.clear();
-            self.update_manifest(|m| m.insert(table, date, entry.clone()))?;
+            let mut replaced = vec![];
+            self.update_manifest(|m| {
+                if only_day {
+                    let days = m.tables.get(table).into_iter().flat_map(|d| d.keys());
+                    replaced = days.filter(|d| **d != date).copied().collect();
+                    for d in &replaced {
+                        m.remove_day(table, *d, Utc::now());
+                    }
+                }
+                m.insert(table, date, entry.clone())
+            })?;
+            for d in replaced {
+                let dir = self.partition_dir(table, d);
+                match std::fs::remove_dir_all(&dir) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        return Err(e).with_context(|| format!("removing {}", dir.display()))
+                    }
+                    _ => {}
+                }
+            }
             return Ok(entry);
         };
         let mut parts: Vec<PathBuf> = std::fs::read_dir(staging)
@@ -229,6 +264,18 @@ impl Lake {
                     .map(|f| Garbage { path: format!("{dir}/{f}"), since: now })
                     .collect();
                 s.garbage.extend(replaced);
+            }
+            if only_day {
+                for (d, old) in std::mem::take(&mut s.days) {
+                    if d != date {
+                        let dir = Self::partition_rel(table, d);
+                        s.garbage.extend(
+                            old.files
+                                .iter()
+                                .map(|f| Garbage { path: format!("{dir}/{f}"), since: now }),
+                        );
+                    }
+                }
             }
             s.days.insert(date, entry.clone());
         });
@@ -635,8 +682,8 @@ impl Lake {
 
     pub fn load_manifest(&self) -> Result<Manifest> {
         if let Some(r) = &self.remote {
-            let shards = self.shards(r)?;
-            return Ok(join_shards(shards.iter().map(|(t, (s, _))| (t, s))));
+            let shards = self.shards_cached(r)?;
+            return Ok(join_shards(shards.iter()));
         }
         let p = self.manifest_path();
         if !p.exists() {
@@ -679,6 +726,50 @@ impl Lake {
             .collect();
         let got = r.get_json_many::<TableShard>(tables.iter().map(|t| shard_rel(t)).collect())?;
         Ok(tables.into_iter().zip(got).filter_map(|(t, s)| Some((t, s?))).collect())
+    }
+
+    /// Every table file of a remote manifest, for reading: files whose ETag
+    /// is unchanged come from the local cache, so a big lake's manifest (many
+    /// MB) isn't downloaded for every command. Writers use [`Self::shards`],
+    /// which reads the versions their conditional writes need.
+    fn shards_cached(&self, r: &Remote) -> Result<BTreeMap<String, TableShard>> {
+        #[derive(Serialize, Deserialize)]
+        struct Cached {
+            etag: String,
+            shard: TableShard,
+        }
+        self.migrate_legacy(r)?;
+        let dir = crate::cache::dir_for(&self.root, &r.url()).join("manifest");
+        let (mut out, mut stale) = (BTreeMap::new(), vec![]);
+        for o in r.list(SHARD_DIR)? {
+            let Some(t) = o.location.filename().and_then(|f| f.strip_suffix(".json")) else {
+                continue;
+            };
+            let hit = std::fs::read(dir.join(format!("{t}.json")))
+                .ok()
+                .and_then(|b| serde_json::from_slice::<Cached>(&b).ok())
+                .filter(|c| o.e_tag.as_ref() == Some(&c.etag));
+            match hit {
+                Some(c) => drop(out.insert(t.to_string(), c.shard)),
+                None => stale.push(t.to_string()),
+            }
+        }
+        let got = r.get_json_many::<TableShard>(stale.iter().map(|t| shard_rel(t)).collect())?;
+        for (t, s) in stale.into_iter().zip(got) {
+            let Some((shard, version)) = s else { continue };
+            let shard = match version.e_tag {
+                Some(etag) => {
+                    let c = Cached { etag, shard };
+                    if let Ok(b) = serde_json::to_vec(&c) {
+                        let _ = crate::cache::write(&dir.join(format!("{t}.json")), &b);
+                    }
+                    c.shard
+                }
+                None => shard,
+            };
+            out.insert(t, shard);
+        }
+        Ok(out)
     }
 
     /// Read-modify-write one table's manifest file (compare-and-swap).

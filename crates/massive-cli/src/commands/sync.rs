@@ -4,7 +4,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::Args;
-use massive_core::{catalog, Config, SyncRequest, Syncer};
+use massive_core::{catalog, tickers, Config, SyncRequest, Syncer};
 
 use super::{human_bytes, parse_date};
 use crate::progress::BarProgress;
@@ -13,9 +13,10 @@ use crate::progress::BarProgress;
 pub struct SyncArgs {
     /// Dataset table name (see `massive datasets --known`) or raw S3 prefix.
     dataset: String,
-    /// Start date (inclusive), YYYY-MM-DD.
+    /// Start date (inclusive), YYYY-MM-DD. Not needed for `tickers`, which
+    /// has no history.
     #[arg(long, value_parser = parse_date)]
-    from: NaiveDate,
+    from: Option<NaiveDate>,
     /// End date (inclusive), default today.
     #[arg(long, value_parser = parse_date)]
     to: Option<NaiveDate>,
@@ -68,26 +69,36 @@ pub async fn run(a: SyncArgs, cfg: &Config) -> Result<()> {
     if let Some(j) = a.convert_jobs {
         cfg.download.convert_jobs = j;
     }
-    let req = SyncRequest {
-        dataset: catalog::resolve(&a.dataset)?,
-        from: a.from,
-        to: a.to.unwrap_or_else(|| chrono::Utc::now().date_naive()),
-        force: a.force,
+    let dataset = catalog::resolve(&a.dataset)?;
+    let to = a.to.unwrap_or_else(|| chrono::Utc::now().date_naive());
+    let from = match a.from {
+        Some(d) => d,
+        None if tickers::is_snapshot(&dataset.prefix) => to,
+        None => anyhow::bail!(
+            "say from when: massive sync {} --from 2026-01-01 (or an age like 30d)",
+            dataset.table
+        ),
     };
-    anyhow::ensure!(req.from <= req.to, "--from must be <= --to");
+    let req = SyncRequest { dataset, from, to, force: a.force };
+    anyhow::ensure!(
+        req.from <= req.to,
+        "the first day ({}) is after the last day ({})",
+        req.from,
+        req.to
+    );
 
     let syncer = Syncer::new(&cfg)?;
     let plan = syncer.plan(&req).await?;
     eprintln!("dataset:  {} ({})", plan.table, plan.prefix);
     eprintln!("range:    {} .. {}", plan.from, plan.to);
     eprintln!("files:    {} to fetch, {} up to date", plan.files_to_fetch, plan.files_up_to_date);
-    if massive_core::news::is_rest(&plan.prefix) {
+    if massive_core::news::is_rest(&plan.prefix) || tickers::is_snapshot(&plan.prefix) {
         eprintln!("download: from the REST API (size known once fetched)");
     } else {
         eprintln!("download: {}", human_bytes(plan.download_bytes));
     }
     if let Some(note) = &plan.access_note {
-        eprintln!("note:     {note}");
+        super::note(&format!("note:     {note}"));
     }
     if a.dry_run || plan.files_to_fetch == 0 {
         return Ok(());
@@ -107,7 +118,7 @@ pub async fn run(a: SyncArgs, cfg: &Config) -> Result<()> {
         human_bytes(report.parquet_bytes)
     );
     for e in &report.errors {
-        eprintln!("  {e}");
+        super::note(&format!("  {e}"));
     }
     if report.files_failed > 0 {
         anyhow::bail!("{} file(s) failed; re-run to retry", report.files_failed);
