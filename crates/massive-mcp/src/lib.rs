@@ -2,7 +2,7 @@
 //!
 //! All tools take structured JSON input and return structured JSON output
 //! (with output schemas). Agent context is provided by the server
-//! instructions and the resources in [`context`].
+//! instructions and the resources in `context`.
 //!
 //! Tool groups live in [`tools`], one module (and one rmcp router) each:
 //! - `data`:       list_datasets, describe_table, query, get_bars
