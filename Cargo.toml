@@ -50,6 +50,13 @@ strsim = "0.11"
 statrs = { version = "0.18", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 
+# Without this, linking the tests runs out of memory on Windows.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
 # Performance first: release builds use thin LTO and a single codegen unit.
 [profile.release]
 opt-level = 3
