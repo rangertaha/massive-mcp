@@ -21,7 +21,7 @@
 
 use std::fmt;
 
-use crate::{lookup, suggest, IndicatorDef};
+use crate::{lookup, IndicatorDef};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error(pub String);
@@ -228,11 +228,11 @@ pub fn is_period_param(name: &str) -> bool {
     name.contains("period") || matches!(name, "window" | "length" | "lookback")
 }
 
-/// Validate a parameter value: finite, within ±MAX_PERIOD, and a whole
+/// Validate a parameter value: finite, within ±`param_limit`, and a whole
 /// number >= 1 for window lengths (`rsi(close, 0)` or `1.5` would otherwise
 /// silently run with a clamped/truncated window).
 pub fn check_param(name: &str, value: f64) -> Result<(), Error> {
-    let max = crate::core::MAX_PERIOD as f64;
+    let max = crate::core::param_limit(name);
     if !value.is_finite() || value.abs() > max {
         return err(format!("parameter `{name}` must be a finite number within ±{max}"));
     }
@@ -267,12 +267,7 @@ impl Call {
     /// Start a call to indicator `name` with default inputs and parameters.
     pub fn new(name: &str) -> Result<Self, Error> {
         let Some(def) = lookup(name) else {
-            let hint = suggest(name, 5);
-            return if hint.is_empty() {
-                err(format!("unknown indicator `{name}`"))
-            } else {
-                err(format!("unknown indicator `{name}`; did you mean: {}", hint.join(", ")))
-            };
+            return err(crate::unknown(name));
         };
         let inputs =
             def.inputs.iter().map(|i| default_input(i).unwrap_or("").to_string()).collect();
@@ -576,6 +571,22 @@ mod tests {
         let one = bb.param("nbdevdn", 1.5).unwrap().output("lower").unwrap();
         // earlier defaults are written explicitly so positions stay correct
         assert_eq!(one.expr(), "bbands_lower(close, 5, 2, 1.5)");
+    }
+
+    #[test]
+    fn every_default_parameter_is_valid() {
+        for d in crate::registry() {
+            for (name, default) in d.params {
+                check_param(name, *default).unwrap();
+            }
+        }
+        // the default given explicitly is not clamped to something else
+        let eom = lookup("eom").unwrap();
+        let x: Vec<f64> = (1..40).map(f64::from).collect();
+        let y: Vec<f64> = x.iter().map(|v| v + 1.0 + v % 3.0).collect();
+        let run = |p: &[f64]| eom.run(&[&y, &x, &y], p)[0].last().copied().unwrap();
+        assert_eq!(run(&[14.0, 1e8]), run(&[]));
+        assert!(check_param("period", 1e7).is_err());
     }
 
     #[test]

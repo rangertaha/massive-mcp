@@ -53,6 +53,16 @@ pub fn lookup(name: &str) -> Option<&'static IndicatorDef> {
     registry().binary_search_by(|d| d.name.cmp(n.as_str())).ok().map(|i| registry()[i])
 }
 
+/// Message for an indicator that doesn't exist, with similar names if any.
+pub fn unknown(name: &str) -> String {
+    let hint = suggest(name, 6);
+    if hint.is_empty() {
+        format!("unknown indicator `{name}`")
+    } else {
+        format!("unknown indicator `{name}`; did you mean: {}", hint.join(", "))
+    }
+}
+
 /// Up to `limit` indicator names similar to `name` (for "did you mean").
 /// Ranks by substring match, then edit distance.
 pub fn suggest(name: &str, limit: usize) -> Vec<&'static str> {
