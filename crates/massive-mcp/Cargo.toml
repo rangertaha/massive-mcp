@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 massive-core.workspace = true
 massive-ta.workspace = true
+massive-polars.workspace = true
 rmcp.workspace = true
 schemars.workspace = true
 tokio.workspace = true

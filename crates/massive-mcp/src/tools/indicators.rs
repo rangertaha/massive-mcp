@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use massive_ta::builder::Window;
-use massive_ta::{lookup, registry, suggest, IndicatorDef};
+use massive_ta::{lookup, registry, IndicatorDef};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::{self, JsonSchema};
 use rmcp::{tool, tool_router};
@@ -129,14 +129,7 @@ pub struct ComputeOutput {
 }
 
 fn find(name: &str) -> Result<&'static IndicatorDef, String> {
-    lookup(name).ok_or_else(|| {
-        let hint = suggest(name, 6);
-        if hint.is_empty() {
-            format!("unknown indicator `{name}`; see list_indicators")
-        } else {
-            format!("unknown indicator `{name}`; did you mean: {}", hint.join(", "))
-        }
-    })
+    lookup(name).ok_or_else(|| format!("{} (see list_indicators)", massive_ta::unknown(name)))
 }
 
 fn sql_names(d: &IndicatorDef) -> Vec<String> {
@@ -204,7 +197,13 @@ impl MassiveServer {
         let d = find(&a.name)?;
         let spec = IndicatorSpec {
             name: d.name.into(),
-            inputs: BTreeMap::new(),
+            // a second series has no default column: show one
+            inputs: d
+                .inputs
+                .iter()
+                .filter(|i| default_column(i).is_none())
+                .map(|i| (i.to_string(), "open".to_string()))
+                .collect(),
             params: d.params.iter().map(|(n, v)| (n.to_string(), *v)).collect(),
             outputs: vec![],
             alias: None,

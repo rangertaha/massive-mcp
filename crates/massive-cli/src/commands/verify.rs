@@ -2,6 +2,7 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use clap::Args;
+use indicatif::{ProgressBar, ProgressStyle};
 use massive_core::lake::Lake;
 use massive_core::verify::{self, IssueKind};
 use massive_core::{catalog, Config, SyncRequest, Syncer};
@@ -24,7 +25,21 @@ pub struct VerifyArgs {
 pub async fn run(a: VerifyArgs, cfg: &Config) -> Result<()> {
     let lake = Lake::for_config(cfg, cfg.ensure_data_dir()?)?;
     let deep = a.deep || a.repair;
-    let r = verify::verify(&lake, deep)?;
+    let check = |tables: &[String]| {
+        let pb = if deep { ProgressBar::no_length() } else { ProgressBar::hidden() };
+        pb.set_style(
+            ProgressStyle::with_template("check {bar:24.cyan/blue} {pos}/{len} days {eta}")
+                .unwrap()
+                .progress_chars("=> "),
+        );
+        let r = verify::verify_with(&lake, deep, tables, &|done, total| {
+            pb.set_length(total as u64);
+            pb.set_position(done as u64);
+        });
+        pb.finish_and_clear();
+        r
+    };
+    let r = check(&[])?;
     println!(
         "{} tables, {} days, {} files, {} rows{}",
         r.tables,
@@ -33,10 +48,6 @@ pub async fn run(a: VerifyArgs, cfg: &Config) -> Result<()> {
         r.rows,
         if deep { "" } else { " (fast check; --deep reads every file)" }
     );
-    if r.ok() {
-        println!("no problems found");
-        return Ok(());
-    }
     for i in r.issues.iter().take(40) {
         let date = i.date.map(|d| d.to_string()).unwrap_or_default();
         println!(
@@ -50,12 +61,25 @@ pub async fn run(a: VerifyArgs, cfg: &Config) -> Result<()> {
     if r.issues.len() > 40 {
         println!("  ... {} more", r.issues.len() - 40);
     }
-    let fix = r.repairable();
+    if r.ok() {
+        println!("no problems found");
+        return Ok(());
+    }
+    let (fix, leftovers) = (r.repairable(), r.leftovers());
     if !a.repair {
-        if !fix.is_empty() {
+        if !fix.is_empty() || !leftovers.is_empty() {
             println!("repair with: massive verify --repair");
         }
-        anyhow::bail!("{} problem(s) found", r.issues.len());
+        anyhow::bail!("{} problem(s) found", r.problems());
+    }
+    if !leftovers.is_empty() {
+        let tables: Vec<String> = leftovers.into_iter().collect();
+        let gc = lake.collect_garbage(&tables)?;
+        println!("deleted {} leftover upload(s)", gc.orphans.saturating_sub(gc.failed));
+        anyhow::ensure!(gc.failed == 0, "{}", gc.error.unwrap_or_default());
+        if fix.is_empty() {
+            return Ok(());
+        }
     }
     if fix.is_empty() {
         println!("nothing repairable (only temporary files)");
@@ -89,8 +113,9 @@ pub async fn run(a: VerifyArgs, cfg: &Config) -> Result<()> {
         bars.finish();
         eprintln!("  {} ok, {} failed", rep.files_ok, rep.files_failed);
     }
-    let after = verify::verify(&lake, true)?;
-    let left = after.issues.iter().filter(|i| i.kind != IssueKind::StaleTmp).count();
+    let after = check(&fix.keys().cloned().collect::<Vec<_>>())?;
+    let left = after.issues.iter().filter(|i| i.kind != IssueKind::StaleTmp);
+    let left = left.filter(|i| i.kind != IssueKind::Uploading).count();
     anyhow::ensure!(left == 0, "{left} problem(s) remain");
     println!("repaired; no problems found");
     Ok(())

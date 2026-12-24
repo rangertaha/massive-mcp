@@ -15,7 +15,7 @@ use crate::server::MassiveServer;
 use crate::types::{compact_result, table_summary, Table};
 
 fn err(e: anyhow::Error) -> String {
-    format!("{e:#}")
+    massive_core::errors::message(&e)
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]

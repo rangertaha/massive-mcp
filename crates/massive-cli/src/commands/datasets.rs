@@ -2,7 +2,7 @@ use anyhow::Result;
 use clap::Args;
 use massive_core::{catalog, Config, Engine, Syncer};
 
-use super::human_bytes;
+use super::{human_bytes, short_count, thousands};
 
 #[derive(Args)]
 pub struct DatasetsArgs {
@@ -41,24 +41,29 @@ pub async fn run(a: DatasetsArgs, cfg: &Config) -> Result<()> {
         println!("try: massive sync stocks_day --from 2025-01-01");
         return Ok(());
     }
-    // 72 columns wide.
-    println!(
-        "{:<18} {:>5} {:>13} {:>9} {:<10} {:<10}",
-        "table", "files", "rows", "size", "first", "last"
-    );
+    let w = tables.iter().map(|t| t.name.len()).max().unwrap_or(0).max(5);
+    println!("{:<w$} {:>6} {:>8} {:>9}  {:<10}  last", "table", "days", "rows", "size", "first");
+    let date = |x: Option<chrono::NaiveDate>| x.map_or("-".to_string(), |d| d.to_string());
+    let (n, mut rows, mut bytes) = (tables.len(), 0, 0);
     for t in tables {
         let c = t.coverage;
-        let d =
-            |x: Option<chrono::NaiveDate>| x.map(|d| d.to_string()).unwrap_or_else(|| "-".into());
+        rows += c.rows;
+        bytes += c.parquet_bytes;
         println!(
-            "{:<18} {:>5} {:>13} {:>9} {:<10} {:<10}",
+            "{:<w$} {:>6} {:>8} {:>9}  {:<10}  {:<10}",
             t.name,
-            c.files,
-            c.rows,
+            thousands(c.files as u64),
+            short_count(c.rows),
             human_bytes(c.parquet_bytes),
-            d(c.first_date),
-            d(c.last_date)
+            date(c.first_date),
+            date(c.last_date)
         );
     }
+    println!(
+        "\n{n} tables, {} rows, {}\n{}",
+        thousands(rows),
+        human_bytes(bytes),
+        engine.lake().location()
+    );
     Ok(())
 }

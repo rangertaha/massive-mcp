@@ -66,6 +66,8 @@ pub enum IssueKindOut {
     Orphan,
     /// Leftovers of interrupted runs.
     StaleTmp,
+    /// Cloud: files being uploaded by a running sync. Not a problem.
+    Uploading,
 }
 
 impl From<massive_core::verify::IssueKind> for IssueKindOut {
@@ -77,6 +79,7 @@ impl From<massive_core::verify::IssueKind> for IssueKindOut {
             K::RowMismatch => Self::RowMismatch,
             K::Orphan => Self::Orphan,
             K::StaleTmp => Self::StaleTmp,
+            K::Uploading => Self::Uploading,
         }
     }
 }
@@ -228,7 +231,7 @@ impl MassiveServer {
 
     #[tool(
         annotations(title = "Verify the lake", read_only_hint = true, open_world_hint = false),
-        description = "Check the local lake's integrity (read-only): manifest entries without \
+        description = "Check the lake's integrity (read-only): manifest entries without \
         files, unreadable Parquet, row-count mismatches (deep), orphan partitions and leftover \
         temp files."
     )]
@@ -236,13 +239,16 @@ impl MassiveServer {
         &self,
         Parameters(a): Parameters<VerifyArgs>,
     ) -> Result<Json<VerifyOutput>, String> {
-        let lake =
-            Lake::for_config(&self.cfg, self.cfg.data_dir()).map_err(|e| format!("{e:#}"))?;
+        let lake = Lake::for_config(&self.cfg, self.cfg.data_dir())
+            .map_err(|e| massive_core::errors::message(&e))?;
         let deep = a.deep.unwrap_or(false);
         let r = tokio::task::spawn_blocking(move || massive_core::verify::verify(&lake, deep))
             .await
             .map_err(|e| e.to_string())?
-            .map_err(|e| format!("{e:#}"))?;
+            .map_err(|e| massive_core::errors::message(&e))?;
+        let leftovers = (!r.leftovers().is_empty()).then(|| {
+            "Leftover uploads don't affect queries; the next sync deletes them.".to_string()
+        });
         let hint = (!r.repairable().is_empty()).then(|| {
             "Re-download the affected days: ask the user to run `massive verify --repair`, or \
              sync_start those dates with force=true."
@@ -254,7 +260,7 @@ impl MassiveServer {
             days: r.days,
             files: r.files,
             rows: r.rows,
-            issue_count: r.issues.len(),
+            issue_count: r.problems(),
             issues: r
                 .issues
                 .iter()
@@ -266,7 +272,7 @@ impl MassiveServer {
                     detail: i.detail.clone(),
                 })
                 .collect(),
-            hint,
+            hint: hint.or(leftovers),
         }))
     }
 }

@@ -164,9 +164,10 @@ fn to_row(f: &FeedSpec, m: &Value) -> Option<Row> {
     let num = |k: &str| m.get(k).and_then(Value::as_f64).unwrap_or(f64::NAN);
     match f.shape {
         Shape::Bars => {
+            // `X:BTC-USD`, `C:EUR-USD`: as in the flat files
             let ticker = match f.market {
-                "crypto" => format!("X:{}", m.get("pair")?.as_str()?.replace('-', "")),
-                "forex" => format!("C:{}", m.get("pair")?.as_str()?.replace('/', "")),
+                "crypto" => format!("X:{}", m.get("pair")?.as_str()?.replace('/', "-")),
+                "forex" => format!("C:{}", m.get("pair")?.as_str()?.replace('/', "-")),
                 _ => m.get("sym")?.as_str()?.to_string(),
             };
             Some(Row {
@@ -736,10 +737,10 @@ mod tests {
         let m = json!({"ev":"XA","pair":"BTC-USD","o":1.0,"c":2.0,"h":3.0,"l":0.5,"v":10.0,"s":1735689600000i64});
         let row = to_row(&f, &m).unwrap();
         assert_eq!(row.ts, 1_735_689_600_000_000_000);
-        assert_eq!((&*row.ticker, row.vals[0], row.vals[2]), ("X:BTCUSD", 10.0, 2.0));
+        assert_eq!((&*row.ticker, row.vals[0], row.vals[2]), ("X:BTC-USD", 10.0, 2.0));
         let f = feed("forex_minute").unwrap();
         let row = to_row(&f, &json!({"ev":"CA","pair":"EUR/USD","o":1.1,"s":1})).unwrap();
-        assert_eq!(&*row.ticker, "C:EURUSD");
+        assert_eq!(&*row.ticker, "C:EUR-USD");
         assert!(row.vals[0].is_nan(), "missing volume is null, not 0");
         let f = feed("indices_values").unwrap();
         let row = to_row(&f, &json!({"ev":"V","T":"I:SPX","val":5000.5,"t":2})).unwrap();

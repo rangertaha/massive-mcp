@@ -29,7 +29,7 @@
 //! them ([`Remote::block`]), which works from any thread, inside or outside a
 //! Tokio runtime.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::future::Future;
 use std::ops::Range;
@@ -44,8 +44,9 @@ use futures::stream::BoxStream;
 use futures::{StreamExt, TryStreamExt};
 use object_store::path::Path as ObjPath;
 use object_store::{
-    GetOptions, GetResult, ListResult, MultipartUpload, ObjectMeta, ObjectStore, ObjectStoreExt,
-    PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult, UpdateVersion,
+    GetOptions, GetRange, GetResult, GetResultPayload, ListResult, MultipartUpload, ObjectMeta,
+    ObjectStore, ObjectStoreExt, PutMode, PutMultipartOptions, PutOptions, PutPayload, PutResult,
+    UpdateVersion,
 };
 use serde::de::DeserializeOwned;
 use serde::Serialize;
@@ -438,11 +439,19 @@ impl Remote {
         let (store, path) = (self.store.clone(), self.path(rel));
         self.block(async move {
             anyhow::ensure!(size >= 12, "{size} bytes: too small for Parquet");
-            let tail = store.get_range(&path, size - 8..size).await?;
-            anyhow::ensure!(&tail[4..] == b"PAR1", "no Parquet footer");
-            let len = u32::from_le_bytes(tail[..4].try_into().unwrap()) as u64;
+            // most footers fit in the first read
+            let start = size.saturating_sub(64 << 10);
+            let tail = store.get_range(&path, start..size).await?;
+            anyhow::ensure!(tail.len() as u64 == size - start, "short read");
+            let end = tail.len() - 8;
+            anyhow::ensure!(&tail[end + 4..] == b"PAR1", "no Parquet footer");
+            let len = u32::from_le_bytes(tail[end..end + 4].try_into().unwrap()) as u64;
             anyhow::ensure!(len + 12 <= size, "footer length {len} exceeds the file");
-            let meta = store.get_range(&path, size - 8 - len..size - 8).await?;
+            let meta = if len as usize <= end {
+                tail.slice(end - len as usize..end)
+            } else {
+                store.get_range(&path, size - 8 - len..size - 8).await?
+            };
             let m = ParquetMetaDataReader::decode_metadata(&meta)?;
             Ok(m.file_metadata().num_rows() as u64)
         })
@@ -699,22 +708,126 @@ pub struct Garbage {
 pub struct CommittedFiles {
     inner: Arc<dyn ObjectStore>,
     lake_prefix: ObjPath,
-    visible: Arc<RwLock<HashSet<ObjPath>>>,
+    /// Committed files, with the size if the manifest tells it.
+    visible: Arc<RwLock<BTreeMap<String, Option<u64>>>>,
+    cache: Option<crate::cache::FileCache>,
+    /// Sizes seen in listings (the engine always lists before it reads).
+    sizes: Arc<RwLock<HashMap<ObjPath, u64>>>,
 }
 
 impl CommittedFiles {
     pub fn new(inner: Arc<dyn ObjectStore>, lake_prefix: ObjPath) -> Self {
-        Self { inner, lake_prefix, visible: Default::default() }
+        Self {
+            inner,
+            lake_prefix,
+            visible: Default::default(),
+            cache: None,
+            sizes: Default::default(),
+        }
+    }
+
+    /// Keep small files and footers in `cache`.
+    pub fn with_cache(mut self, cache: Option<crate::cache::FileCache>) -> Self {
+        self.cache = cache;
+        self
+    }
+
+    /// `ranges` of a file through the cache; `None` if they aren't cacheable.
+    async fn cached(
+        &self,
+        l: &ObjPath,
+        ranges: &[Range<u64>],
+    ) -> Option<object_store::Result<Vec<Bytes>>> {
+        use crate::cache::{Part, FOOTER, SMALL_FILE};
+        let cache = self.cache.as_ref()?;
+        let size = *self.sizes.read().unwrap().get(l)?;
+        if ranges.iter().any(|r| r.start > r.end || r.end > size) {
+            return None; // let the store report it
+        }
+        let fetch = |range: Range<u64>, part: Part| async move {
+            let len = range.end - range.start;
+            if let Some(b) = cache.get(l.as_ref(), &part, len).await {
+                return Ok(b);
+            }
+            let b = self.inner.get_ranges(l, &[range]).await?.pop().unwrap_or_default();
+            if b.len() as u64 == len {
+                cache.put(l.as_ref(), &part, &b).await;
+            }
+            Ok::<_, object_store::Error>(b)
+        };
+        if size <= SMALL_FILE {
+            let whole = match fetch(0..size, Part::Whole).await {
+                Ok(b) if b.len() as u64 == size => b,
+                Ok(_) => return None,
+                Err(e) => return Some(Err(e)),
+            };
+            return Some(Ok(ranges
+                .iter()
+                .map(|r| whole.slice(r.start as usize..r.end as usize))
+                .collect()));
+        }
+        if ranges.iter().all(|r| r.start >= size.saturating_sub(FOOTER)) {
+            let reads = ranges.iter().map(|r| fetch(r.clone(), Part::Footer(r.clone())));
+            return Some(futures::future::try_join_all(reads).await);
+        }
+        // columns of a large file, so that asking again is quick
+        if ranges.iter().any(|r| r.end - r.start > crate::cache::DATA) {
+            return None;
+        }
+        let parts: Vec<Part> = ranges.iter().cloned().map(Part::Columns).collect();
+        let gets =
+            ranges.iter().zip(&parts).map(|(r, p)| cache.get(l.as_ref(), p, r.end - r.start));
+        let mut have = futures::future::join_all(gets).await;
+        let missing: Vec<usize> = (0..ranges.len()).filter(|i| have[*i].is_none()).collect();
+        if !missing.is_empty() {
+            // in one call, so that the store can join neighbouring ranges
+            let want: Vec<Range<u64>> = missing.iter().map(|i| ranges[*i].clone()).collect();
+            let got = match self.inner.get_ranges(l, &want).await {
+                Ok(g) if g.len() == want.len() => g,
+                Ok(_) => return None,
+                Err(e) => return Some(Err(e)),
+            };
+            for (i, b) in missing.into_iter().zip(got) {
+                cache.put_later(l.as_ref(), &parts[i], &b);
+                have[i] = Some(b);
+            }
+        }
+        Some(Ok(have.into_iter().flatten().collect()))
+    }
+
+    /// The committed files under `prefix`, from the manifest alone. `None`
+    /// if it doesn't tell everything a listing would.
+    fn list_manifest(&self, prefix: Option<&ObjPath>) -> Option<Vec<ObjectMeta>> {
+        let p = prefix.filter(|p| p.prefix_match(&self.lake_prefix).is_some())?;
+        let start = format!("{p}/");
+        let visible = self.visible.read().unwrap();
+        let mut out = vec![];
+        for (k, size) in visible.range(start.clone()..).take_while(|(k, _)| k.starts_with(&start)) {
+            out.push(ObjectMeta {
+                location: ObjPath::parse(k).ok()?,
+                // files are never rewritten, so any fixed time will do
+                last_modified: Default::default(),
+                size: (*size)?,
+                e_tag: None,
+                version: None,
+            });
+        }
+        let mut sizes = self.sizes.write().unwrap();
+        sizes.extend(out.iter().map(|m| (m.location.clone(), m.size)));
+        Some(out)
     }
 
     /// Replace the set of visible files (after re-reading the manifest).
-    pub fn set_visible(&self, files: HashSet<ObjPath>) {
+    pub fn set_visible(&self, files: impl IntoIterator<Item = (ObjPath, Option<u64>)>) {
+        let files: BTreeMap<String, Option<u64>> =
+            files.into_iter().map(|(p, n)| (p.to_string(), n)).collect();
+        self.sizes.write().unwrap().retain(|p, _| files.contains_key(p.as_ref()));
         *self.visible.write().unwrap() = files;
     }
 
     fn keep(&self, m: &ObjectMeta) -> bool {
         m.location.prefix_match(&self.lake_prefix).is_none()
-            || self.visible.read().unwrap().contains(&m.location)
+            || self.visible.read().unwrap().contains_key(m.location.as_ref())
     }
 }
 
@@ -742,6 +855,35 @@ impl ObjectStore for CommittedFiles {
         self.inner.put_multipart_opts(l, o).await
     }
     async fn get_opts(&self, l: &ObjPath, o: GetOptions) -> object_store::Result<GetResult> {
+        let size = self.sizes.read().unwrap().get(l).copied();
+        let range = match (&o.range, size) {
+            (Some(GetRange::Bounded(r)), Some(n)) => Some(r.start..r.end.min(n)),
+            (Some(GetRange::Suffix(k)), Some(n)) => Some(n.saturating_sub(*k)..n),
+            _ => None,
+        };
+        let plain = GetOptions { range: o.range.clone(), ..Default::default() };
+        if let (Some(r), Some(size), false, true) =
+            (range, size, o.head, format!("{o:?}") == format!("{plain:?}"))
+        {
+            if let Some(got) = self.cached(l, std::slice::from_ref(&r)).await {
+                let b = got?.pop().unwrap_or_default();
+                return Ok(GetResult {
+                    payload: GetResultPayload::Stream(
+                        futures::stream::once(async move { Ok(b) }).boxed(),
+                    ),
+                    meta: ObjectMeta {
+                        location: l.clone(),
+                        last_modified: Default::default(),
+                        size,
+                        e_tag: None,
+                        version: None,
+                    },
+                    range: r,
+                    attributes: Default::default(),
+                    extensions: Default::default(),
+                });
+            }
+        }
         self.inner.get_opts(l, o).await
     }
     async fn get_ranges(
@@ -749,7 +891,10 @@ impl ObjectStore for CommittedFiles {
         l: &ObjPath,
         ranges: &[Range<u64>],
     ) -> object_store::Result<Vec<Bytes>> {
-        self.inner.get_ranges(l, ranges).await
+        match self.cached(l, ranges).await {
+            Some(r) => r,
+            None => self.inner.get_ranges(l, ranges).await,
+        }
     }
     fn delete_stream(
         &self,
@@ -758,19 +903,54 @@ impl ObjectStore for CommittedFiles {
         self.inner.delete_stream(locations)
     }
     fn list(&self, p: Option<&ObjPath>) -> BoxStream<'static, object_store::Result<ObjectMeta>> {
+        if let Some(files) = self.list_manifest(p) {
+            return futures::stream::iter(files.into_iter().map(Ok)).boxed();
+        }
         let (prefix, visible) = (self.lake_prefix.clone(), self.visible.clone());
+        let sizes = self.sizes.clone();
         self.inner
             .list(p)
             .try_filter(move |m| {
                 let keep = m.location.prefix_match(&prefix).is_none()
-                    || visible.read().unwrap().contains(&m.location);
+                    || visible.read().unwrap().contains_key(m.location.as_ref());
+                if keep {
+                    sizes.write().unwrap().insert(m.location.clone(), m.size);
+                }
                 futures::future::ready(keep)
             })
             .boxed()
     }
     async fn list_with_delimiter(&self, p: Option<&ObjPath>) -> object_store::Result<ListResult> {
+        if let (Some(files), Some(p)) = (self.list_manifest(p), p) {
+            let mut r = ListResult {
+                common_prefixes: vec![],
+                objects: vec![],
+                extensions: Default::default(),
+            };
+            for m in files {
+                let mut rest = m.location.prefix_match(p).expect("listed by prefix");
+                let first = rest.next();
+                match (first, rest.next()) {
+                    (Some(dir), Some(_)) => {
+                        let dir = p.clone().join(dir);
+                        // the files are in order
+                        if r.common_prefixes.last() != Some(&dir) {
+                            r.common_prefixes.push(dir);
+                        }
+                    }
+                    _ => {
+                        drop(rest);
+                        r.objects.push(m);
+                    }
+                }
+            }
+            return Ok(r);
+        }
         let mut r = self.inner.list_with_delimiter(p).await?;
         r.objects.retain(|m| self.keep(m));
+        let mut sizes = self.sizes.write().unwrap();
+        sizes.extend(r.objects.iter().map(|m| (m.location.clone(), m.size)));
+        drop(sizes);
         Ok(r)
     }
     async fn copy_opts(
@@ -871,7 +1051,7 @@ mod tests {
             mem.put(&ObjPath::from(p), PutPayload::from_static(b"x")).await.unwrap();
         }
         let cf = CommittedFiles::new(mem, ObjPath::from("r/lake"));
-        cf.set_visible([ObjPath::from("r/lake/t/date=1/a.parquet")].into_iter().collect());
+        cf.set_visible([(ObjPath::from("r/lake/t/date=1/a.parquet"), None)]);
         let all: Vec<String> =
             cf.list(None).map_ok(|m| m.location.to_string()).try_collect().await.unwrap();
         assert_eq!(all.len(), 2);
@@ -879,5 +1059,64 @@ mod tests {
         assert!(all.contains(&"r/other.txt".to_string()));
         let d = cf.list_with_delimiter(Some(&ObjPath::from("r/lake/t/date=1"))).await.unwrap();
         assert_eq!(d.objects.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn listings_come_from_the_manifest_when_it_knows_the_sizes() {
+        // an empty bucket: nothing below can come from it
+        let cf = CommittedFiles::new(Arc::new(InMemory::new()), ObjPath::from("r/lake"));
+        let files =
+            ["t/date=1/a.parquet", "t/date=1/b.parquet", "t/date=2/c.parquet", "t2/date=1/d"];
+        let path = |f: &str| ObjPath::from(format!("r/lake/{f}"));
+        cf.set_visible(files.map(|f| (path(f), Some(7))));
+        let list = |p: &str| cf.list(Some(&path(p))).try_collect::<Vec<_>>();
+        let t = list("t").await.unwrap();
+        assert_eq!(t.len(), 3, "not those of t2");
+        assert!(t.iter().all(|m| m.size == 7));
+        let d = cf.list_with_delimiter(Some(&path("t"))).await.unwrap();
+        assert_eq!(d.common_prefixes, [path("t/date=1"), path("t/date=2")]);
+        assert!(d.objects.is_empty());
+        let d = cf.list_with_delimiter(Some(&path("t/date=1"))).await.unwrap();
+        assert_eq!((d.objects.len(), d.common_prefixes.len()), (2, 0));
+        // one unknown size: ask the bucket
+        cf.set_visible([(path(files[0]), Some(7)), (path(files[1]), None)]);
+        assert!(list("t").await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn columns_of_large_files_are_read_once() {
+        let mem = Arc::new(InMemory::new());
+        let p = ObjPath::from("r/lake/t/date=1/a.parquet");
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        mem.put(&p, PutPayload::from(data.clone())).await.unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::cache::FileCache::open(dir.path(), "s3://b", 1 << 30);
+        let cf = CommittedFiles::new(mem.clone(), ObjPath::from("r/lake")).with_cache(cache);
+        cf.set_visible([(p.clone(), Some(data.len() as u64))]);
+        let _: Vec<_> = cf.list(Some(&ObjPath::from("r/lake/t"))).try_collect().await.unwrap();
+        let (a, b, c) = (10..1000, 5000..9000, 20_000..20_001);
+        cf.get_ranges(&p, &[a.clone(), b.clone()]).await.unwrap();
+        for _ in 0..200 {
+            let found = walk(dir.path());
+            if found == 2 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // one range is new, two come from the cache, in the order asked for
+        let got = cf.get_ranges(&p, &[b.clone(), c.clone(), a.clone()]).await.unwrap();
+        for (g, r) in got.iter().zip([&b, &c, &a]) {
+            assert_eq!(&g[..], &data[r.start as usize..r.end as usize]);
+        }
+        mem.delete(&p).await.unwrap();
+        assert!(cf.get_ranges(&p, &[a, b]).await.is_ok(), "cached");
+        assert!(cf.get_ranges(&p, std::slice::from_ref(&(40_000..40_001))).await.is_err());
+    }
+
+    fn walk(d: &std::path::Path) -> usize {
+        let e = std::fs::read_dir(d).into_iter().flatten().flatten();
+        let tmp = |p: &std::path::Path| p.to_string_lossy().contains("tmp-");
+        e.map(|e| if e.path().is_dir() { walk(&e.path()) } else { usize::from(!tmp(&e.path())) })
+            .sum()
     }
 }

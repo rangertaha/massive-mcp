@@ -10,10 +10,12 @@ pub mod health;
 pub mod indicators;
 pub mod insights;
 pub mod live;
+pub mod models;
+pub mod reference;
 pub mod sync;
 
 use chrono::NaiveDate;
 pub(crate) fn parse_date(field: &str, s: &str) -> Result<NaiveDate, String> {
-    NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
-        .map_err(|_| format!("`{field}` must be YYYY-MM-DD, got `{s}`"))
+    massive_core::input::date(s, chrono::Utc::now().date_naive())
+        .map_err(|e| format!("`{field}` can't be `{s}`: {e}"))
 }

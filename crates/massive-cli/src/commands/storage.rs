@@ -33,6 +33,12 @@ pub struct MirrorArgs {
 pub enum StorageCmd {
     /// Show where the lake is, its size and whether it is available.
     Show,
+    /// Switch to another lake: a folder (e.g. on an external drive) or a bucket.
+    Use {
+        /// Folder holding a lake (from `massive export` or `backup`), an empty
+        /// folder to start a new one in, or s3://, gs://, az:// URL.
+        target: String,
+    },
     /// Copy the lake to DIR, verify it, and make DIR the data dir.
     Move(MoveArgs),
     /// Copy the local lake into cloud storage and keep the lake there.
@@ -102,8 +108,8 @@ fn run_mirror(
 fn ensure_local_lake(cfg: &Config, what: &str) -> Result<()> {
     if let Some(spec) = cfg.storage_spec() {
         anyhow::bail!(
-            "the lake is in {} (storage.url); `{what}` works on a local lake. Use the \
-             provider's versioning or replication to back up a bucket",
+            "the lake is in {} (storage.url); `{what}` works on a local lake. To copy it to a \
+             drive: massive export DIR (add --use to switch to the copy)",
             spec.url
         );
     }
@@ -171,7 +177,17 @@ pub fn storage(cmd: StorageCmd, cfg: &Config, data_dir_overridden: bool) -> Resu
                 let (files, bytes) = backup::usage(&dir)?;
                 println!("files:     {files}");
                 println!("size:      {}", human_bytes(bytes));
+                if let Some(free) = massive_core::export::free_space(&dir) {
+                    println!("free:      {}", human_bytes(free));
+                }
             }
+        }
+        StorageCmd::Use { target } => {
+            anyhow::ensure!(
+                !data_dir_overridden,
+                "--data-dir or MASSIVE_DATA_DIR selects the lake here; leave it out"
+            );
+            use_lake(&target)?
         }
         StorageCmd::Push(p) => push(p, cfg)?,
         StorageCmd::Move(m) => {
@@ -204,6 +220,75 @@ pub fn storage(cmd: StorageCmd, cfg: &Config, data_dir_overridden: bool) -> Resu
             }
         }
     }
+    Ok(())
+}
+
+/// Fails when environment variables select the lake: they would override the
+/// config file that [`use_lake`] edits.
+pub fn ensure_switchable() -> Result<()> {
+    for v in [massive_core::config::ENV_DATA_DIR, "MASSIVE_STORAGE_URL"] {
+        anyhow::ensure!(
+            std::env::var_os(v).is_none_or(|x| x.is_empty()),
+            "{v} is set and overrides the config file; unset it first"
+        );
+    }
+    Ok(())
+}
+
+/// Point the configuration at another lake, after checking it can be used.
+pub fn use_lake(target: &str) -> Result<()> {
+    use massive_core::lake::Lake;
+    ensure_switchable()?;
+    let old = Config::load()?;
+    let mut new = old.clone();
+    if target.contains("://") {
+        new.storage.url = target.trim_end_matches('/').to_string();
+        // while the lake was a folder, data_dir was that folder: a bucket
+        // must not need its drive as a work dir
+        if old.storage_spec().is_none() {
+            new.data_dir = None;
+        }
+    } else {
+        let dir = std::path::absolute(target)?;
+        anyhow::ensure!(
+            dir.is_dir(),
+            "{} does not exist. If it is on an external drive, is the drive mounted? To start a \
+             new lake there, create the folder first",
+            dir.display()
+        );
+        let has_lake = dir.join("state").join("manifest.json").is_file();
+        let empty = std::fs::read_dir(&dir)?.next().is_none();
+        anyhow::ensure!(
+            has_lake || empty,
+            "{} has files but no lake in it. Copy one there with `massive export {}`, or choose \
+             an empty folder",
+            dir.display(),
+            dir.display()
+        );
+        new.use_data_dir(dir);
+    }
+    let lake = Lake::for_config(&new, new.data_dir())?;
+    let tables = lake.load_manifest()?.tables.len();
+    let was = Lake::for_config(&old, old.data_dir()).map(|l| l.location());
+
+    let path = Config::default_write_target();
+    let dir = new.data_dir.as_ref().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+    Config::set_in_file(&path, "data_dir", &dir)?;
+    Config::set_in_file(&path, "storage.url", &new.storage.url)?;
+    let now = Config::load()?;
+    anyhow::ensure!(
+        now.storage.url == new.storage.url && now.data_dir() == new.data_dir(),
+        "saved in {}, but another config file or a MASSIVE_* variable still selects a different \
+         lake (see `massive config show`)",
+        path.display()
+    );
+    eprintln!("now using  {} ({tables} tables)", lake.location());
+    match was {
+        Ok(was) if was != lake.location() => eprintln!("before     {was} (unchanged)"),
+        _ => {}
+    }
+    eprintln!("saved in   {}", path.display());
+    eprintln!("restart your AI app and `massive live` if they are running: they keep the old lake");
     Ok(())
 }
 

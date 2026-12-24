@@ -142,7 +142,8 @@ fn status(cfg: &Config) -> Result<()> {
     let lake = Lake::new(cfg.data_dir());
     let running = LiveStatus::is_running(&lake);
     let Some(s) = LiveStatus::read(&lake) else {
-        println!("no live consumer has run here (start: massive live run, or massive live install-service)");
+        println!("no live feed has run here");
+        println!("start one with: massive live run (or: massive live install-service)");
         return Ok(());
     };
     println!(

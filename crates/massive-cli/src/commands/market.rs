@@ -1,11 +1,11 @@
 use anyhow::Result;
 use chrono::NaiveDate;
 use clap::Args;
-use massive_core::format::{render, TextFormat};
+use massive_core::format::TextFormat;
 use massive_core::screens::{self, MarketRequest, ScreenRequest};
 use massive_core::{Config, Engine};
 
-use super::parse_date;
+use super::{note, parse_date, print_rows};
 
 #[derive(Args)]
 pub struct MarketArgs {
@@ -72,7 +72,7 @@ pub async fn run_market(a: MarketArgs, cfg: &Config) -> Result<()> {
     let m = screens::market_overview(&engine, &req).await?;
     println!("market {} vs {} ({})", m.date, m.prev_date, req.table);
     for w in &m.warnings {
-        eprintln!("warning: {w}");
+        note(&format!("warning: {w}"));
     }
     for (title, r) in [
         ("Top gainers", &m.gainers),
@@ -81,10 +81,7 @@ pub async fn run_market(a: MarketArgs, cfg: &Config) -> Result<()> {
         ("Unusual volume (vs 20-day avg)", &m.unusual_volume),
     ] {
         println!("\n{title}");
-        print!("{}", render(&r.batches, a.format)?);
-        if a.format == TextFormat::Table {
-            println!();
-        }
+        print_rows(&r.batches, a.format)?;
     }
     Ok(())
 }
@@ -106,15 +103,11 @@ pub async fn run_screen(a: ScreenArgs, cfg: &Config) -> Result<()> {
         eprintln!("{}\n", s.sql);
     }
     for w in &s.warnings {
-        eprintln!("warning: {w}");
+        note(&format!("warning: {w}"));
     }
     eprintln!("{} match(es) on {}", r.rows, s.date);
     if r.rows == 0 {
         return Ok(());
     }
-    print!("{}", render(&r.batches, a.format)?);
-    if a.format == TextFormat::Table {
-        println!();
-    }
-    Ok(())
+    print_rows(&r.batches, a.format)
 }

@@ -40,6 +40,7 @@ use rmcp::{tool, tool_router};
 use serde::{Deserialize, Serialize};
 
 use super::parse_date;
+use super::sync::gib;
 use crate::jobs::JobState;
 use crate::server::MassiveServer;
 
@@ -74,9 +75,22 @@ pub struct ExportPlanOutput {
     pub days: usize,
     /// Their size in GiB (Parquet, copied as is).
     pub gib: f64,
+    /// Free space on the target drive in GiB, if known.
+    pub free_gib: Option<f64>,
+    /// Whether it fits (export_start refuses otherwise).
+    pub fits: bool,
+    /// What each table adds, largest first.
+    pub per_table: Vec<TableExport>,
     /// Days already in the target from an earlier export (skipped).
     pub up_to_date: usize,
     pub next_steps: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct TableExport {
+    pub table: String,
+    pub days: usize,
+    pub gib: f64,
 }
 
 #[derive(Debug, Clone, Serialize, JsonSchema)]
@@ -183,7 +197,13 @@ impl MassiveServer {
             .await
             .map_err(e)?
             .map_err(e)?;
-        let next_steps = if plan.days == 0 {
+        let next_steps = if plan.short_by() > 0 {
+            vec![format!(
+                "It does not fit: {} GiB short. Choose fewer tables or a date range (see \
+                 per_table), or another drive.",
+                gib(plan.short_by())
+            )]
+        } else if plan.days == 0 {
             vec!["Nothing to copy: the folder is up to date.".into()]
         } else {
             vec!["Call export_start with the same arguments, then poll export_status.".into()]
@@ -191,9 +211,16 @@ impl MassiveServer {
         Ok(Json(ExportPlanOutput {
             dir: req.dir.display().to_string(),
             source,
-            tables: plan.tables,
+            tables: plan.tables.clone(),
             days: plan.days,
-            gib: (plan.bytes as f64 / (1u64 << 30) as f64 * 1000.0).round() / 1000.0,
+            gib: gib(plan.bytes),
+            free_gib: plan.free_bytes.map(gib),
+            fits: plan.short_by() == 0,
+            per_table: plan
+                .per_table
+                .iter()
+                .map(|(t, days, b)| TableExport { table: t.clone(), days: *days, gib: gib(*b) })
+                .collect(),
             up_to_date: plan.up_to_date,
             next_steps,
         }))
@@ -208,7 +235,9 @@ impl MassiveServer {
             open_world_hint = false
         ),
         description = "Copy tables (optionally a date range) from the lake into an existing folder, \
-        e.g. an external drive, in the background. The folder becomes a self-contained Parquet lake. \
+        e.g. an external drive, in the background. The folder becomes a self-contained Parquet lake; \
+        this server keeps using its own lake (to switch, the user runs `massive storage use DIR` and \
+        restarts the client). \
         Re-running continues where it stopped (days already copied are skipped). Returns a job id: \
         poll export_status."
     )]
@@ -223,6 +252,15 @@ impl MassiveServer {
             .await
             .map_err(e)?
             .map_err(e)?;
+        if plan.short_by() > 0 {
+            return Err(format!(
+                "not enough space in {}: {} GiB to copy, {} GiB short. Call export_plan for the \
+                 size of each table, then choose tables or a date range",
+                req.dir.display(),
+                gib(plan.bytes),
+                gib(plan.short_by())
+            ));
+        }
         let n = self.exports.next.fetch_add(1, Ordering::Relaxed) + 1;
         let job = Arc::new(ExportJob {
             id: format!("export-{n}"),

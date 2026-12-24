@@ -9,6 +9,9 @@
 //! - [`lake`]      on-disk layout + manifest
 //! - [`live`]      WebSocket feeds ingested into the lake (`massive live`)
 //! - [`news`]      news articles from the REST API, as the `news` table
+//! - [`ml`]        train models on queries, predict in SQL
+//! - [`tickers`]   ticker names, types and exchanges, as the `tickers` table
+//! - [`rest_tables`] splits, dividends, financials, Benzinga and ETF Global
 //! - [`remote`]    the lake in cloud object storage (S3, GCS, Azure)
 //! - [`backup`]    incremental mirror to/from external drives
 //! - [`sync`]      plan/run with bounded concurrency and progress events
@@ -19,22 +22,29 @@ pub mod access;
 pub mod analysis;
 pub mod analytics;
 pub mod backup;
+pub mod cache;
 pub mod catalog;
 pub mod config;
 pub mod convert;
 pub mod doctor;
 pub mod engine;
+pub mod errors;
 pub mod export;
 pub mod flatfiles;
 pub mod format;
+pub mod input;
 pub mod lake;
 pub mod live;
+pub mod ml;
 pub mod news;
 pub mod prune;
 pub mod remote;
+pub mod rest_tables;
 pub mod screens;
 pub mod sync;
+pub mod tickers;
 pub mod verify;
+pub mod warmup;
 
 pub use datafusion;
 

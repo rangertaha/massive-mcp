@@ -214,7 +214,8 @@ impl MassiveServer {
                         service massive-live or `massive live run`); see live_status"
                 .into());
         }
-        let consumer = Live::new(&self.cfg, lake, &a.feeds).map_err(|e| format!("{e:#}"))?;
+        let consumer =
+            Live::new(&self.cfg, lake, &a.feeds).map_err(|e| massive_core::errors::message(&e))?;
         let (stop, rx) = tokio::sync::watch::channel(false);
         let task = tokio::spawn(consumer.clone().run(rx));
         // surface immediate failures (lock, config) instead of a silent stop
@@ -223,7 +224,7 @@ impl MassiveServer {
             let r = task.await.map_err(|e| e.to_string())?;
             return Err(format!(
                 "live feeds stopped at once: {}",
-                r.err().map(|e| format!("{e:#}")).unwrap_or_default()
+                r.err().map(|e| massive_core::errors::message(&e)).unwrap_or_default()
             ));
         }
         let out = self.live_output(Some(consumer.status()), true, "this_server");

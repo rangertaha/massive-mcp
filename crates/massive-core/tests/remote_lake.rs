@@ -8,6 +8,7 @@ use std::time::Duration;
 use chrono::NaiveDate;
 use flate2::write::GzEncoder;
 use massive_core::catalog;
+use massive_core::datafusion;
 use massive_core::flatfiles::FlatFiles;
 use massive_core::lake::Lake;
 use massive_core::prune::{self, PruneRequest};
@@ -117,11 +118,28 @@ async fn sync_query_replace_verify_prune() {
     let m = lake.load_manifest().unwrap();
     assert_eq!(m.garbage.len(), 3, "replaced files wait out the grace period");
 
-    // verify: data fine, the stray upload is an orphan
+    // verify: data fine; the stray upload is recent, so it may be a running
+    // sync and is not a problem
     let v = verify::verify(&lake, true).unwrap();
     assert_eq!((v.days, v.rows), (3, 6));
     let kinds: Vec<_> = v.issues.iter().map(|i| (i.kind, i.date)).collect();
-    assert_eq!(kinds, vec![(verify::IssueKind::Orphan, Some(d(2)))]);
+    assert_eq!(kinds, vec![(verify::IssueKind::Uploading, Some(d(2)))]);
+    assert!(v.ok() && v.problems() == 0 && v.repairable().is_empty());
+
+    // so is one of another size than the manifest says (queries rely on it)
+    let cut = ObjPath::from(format!(
+        "team/massive/{}/{}",
+        Lake::partition_rel("stocks_day", d(6)),
+        m.tables["stocks_day"][&d(6)].files[0]
+    ));
+    let whole = bucket.get(&cut).await.unwrap().bytes().await.unwrap();
+    bucket.put(&cut, whole.slice(..whole.len() - 1).into()).await.unwrap();
+    let v = verify::verify(&lake, false).unwrap();
+    assert!(v
+        .issues
+        .iter()
+        .any(|i| i.kind == verify::IssueKind::Unreadable && i.date == Some(d(6))));
+    bucket.put(&cut, whole.into()).await.unwrap();
 
     // a missing object is reported
     let gone = &m.tables["stocks_day"][&d(3)].files[0];
@@ -261,4 +279,77 @@ async fn export_from_the_bucket_to_a_folder() {
     let local = Lake::new(out.path());
     let engine = Engine::open(local, 0, Duration::from_secs(30)).await.unwrap();
     assert_eq!(count(&engine).await, (4, 10.0));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tickers_refresh_replaces_the_snapshot() {
+    use massive_core::tickers::{self, Ticker};
+    let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+    let (dir, lake) = machine(&bucket);
+    let commit = |day: u32, names: &[&str]| {
+        let rows = names.iter().map(|t| Ticker { ticker: t.to_string(), ..Default::default() });
+        let (lake, rows, stage) =
+            (lake.clone(), rows.collect(), dir.path().join(format!("s{day}")));
+        tokio::task::spawn_blocking(move || {
+            let ds = catalog::resolve("tickers").unwrap();
+            tickers::commit(&lake, &ds, d(day), rows, 1, &stage).unwrap()
+        })
+    };
+    commit(1, &["AAPL", "GONE"]).await.unwrap();
+    let mut e = Engine::open(lake.clone(), 0, Duration::from_secs(30)).await.unwrap();
+    assert_eq!(e.query("SELECT ticker FROM tickers", 10).await.unwrap().rows, 2);
+
+    // an open engine follows the switch to the next day's snapshot
+    commit(2, &["AAPL", "MSFT", "NVDA"]).await.unwrap();
+    e.refresh_if_changed().await.unwrap();
+    let r = e.query("SELECT DISTINCT date, ticker FROM tickers", 10).await.unwrap();
+    assert_eq!(r.rows, 3);
+    let m = lake.load_manifest().unwrap();
+    assert_eq!(m.tables["tickers"].keys().copied().collect::<Vec<_>>(), [d(2)]);
+    assert_eq!(m.garbage.len(), 1, "the old file is deleted after its grace period");
+}
+
+/// The first crypto trades file is empty, which used to fix prices as text
+/// for the whole table. Such tables are read as numbers.
+#[tokio::test(flavor = "multi_thread")]
+async fn prices_stored_as_text_are_read_as_numbers() {
+    let mem = Arc::new(InMemory::new());
+    let header = "ticker,conditions,exchange,id,participant_timestamp,price,size\n";
+    for (day, rows) in [(1, ""), (2, "X:BTC-USD,2,1,7,1735828800000000000,9.5000000000,0.25\n")] {
+        let key = format!("global_crypto/trades_v1/2025/01/{}.csv.gz", d(day));
+        let body = gz(&format!("{header}{rows}"));
+        mem.put(&ObjPath::from(key), PutPayload::from(body)).await.unwrap();
+    }
+    for old in [false, true] {
+        let bucket: Arc<dyn ObjectStore> = Arc::new(InMemory::new());
+        let (_dir, lake) = machine(&bucket);
+        let ds = catalog::resolve("crypto_trades").unwrap();
+        if old {
+            // as an older version left it
+            let columns = ["price", "size"].map(|c| (c.to_string(), "utf8".to_string()));
+            let meta = massive_core::lake::TableMeta {
+                prefix: ds.prefix.clone(),
+                sorted_by: vec![],
+                columns: columns.into_iter().collect(),
+                sort_known: false,
+            };
+            let l = lake.clone();
+            tokio::task::spawn_blocking(move || {
+                l.update_table_meta("crypto_trades", |_| Ok(Some(meta.clone()))).unwrap()
+            })
+            .await
+            .unwrap();
+        }
+        let s = Syncer::with_parts(FlatFiles::from_store(mem.clone()), lake.clone(), 2, 1);
+        let req = SyncRequest { dataset: ds, from: d(1), to: d(2), force: false };
+        let plan = s.plan(&req).await.unwrap();
+        let r = s.run(&req.dataset, &plan, Arc::new(NoProgress)).await.unwrap();
+        assert_eq!(r.files_failed, 0, "{:?}", r.errors);
+        let e = Engine::open(lake, 0, Duration::from_secs(30)).await.unwrap();
+        let sql = "SELECT count(*) FROM crypto_trades WHERE price * size > 2 AND price > 9";
+        let out = e.query(sql, 1).await.unwrap();
+        let n = out.batches[0].column(0).as_ref();
+        let n = n.as_any().downcast_ref::<datafusion::arrow::array::Int64Array>().unwrap();
+        assert_eq!(n.value(0), 1, "old: {old}");
+    }
 }

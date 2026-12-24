@@ -62,6 +62,21 @@ pub struct QueryResult {
     pub truncated: bool,
 }
 
+impl QueryResult {
+    /// The first `n` rows.
+    pub fn head(mut self, n: usize) -> Self {
+        let mut left = n;
+        for b in &mut self.batches {
+            *b = b.slice(0, b.num_rows().min(left));
+            left -= b.num_rows();
+        }
+        self.batches.retain(|b| b.num_rows() > 0);
+        self.truncated |= self.rows > n;
+        self.rows = self.rows.min(n);
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TableInfo {
     pub name: String,
@@ -69,6 +84,11 @@ pub struct TableInfo {
     #[serde(flatten)]
     pub coverage: TableCoverage,
 }
+
+/// Memory for Parquet footers, so that later queries need not read them again.
+const METADATA_CACHE: usize = 256 << 20;
+/// Files of a cloud lake read at once.
+const REMOTE_PARTITIONS: usize = 32;
 
 #[derive(Clone)]
 pub struct Engine {
@@ -80,9 +100,13 @@ pub struct Engine {
     broken: Vec<(String, String)>,
     /// What each registration was based on; a change re-registers the table.
     fingerprint: Fingerprint,
+    /// Days with data per table (from the manifest), oldest first.
+    days: std::collections::BTreeMap<String, Vec<chrono::NaiveDate>>,
     /// Remote lakes: the store queries read through (its visible file set
     /// follows the manifest).
     committed: Option<Arc<CommittedFiles>>,
+    /// Saved models, for `predict`.
+    pub(crate) models: massive_ml::Store,
 }
 
 /// Registration inputs that can change under a running server: the table
@@ -121,31 +145,48 @@ impl Fingerprint {
 
 impl Engine {
     pub async fn new(cfg: &Config) -> Result<Self> {
-        Self::open(
+        Self::open_with(
             Lake::for_config(cfg, cfg.ensure_data_dir()?)?,
             cfg.query.memory_limit_mb,
             Duration::from_secs(cfg.query.timeout_secs.max(1)),
+            cfg.storage.cache_mb.saturating_mul(1 << 20),
         )
         .await
     }
 
     pub async fn open(lake: Lake, memory_limit_mb: usize, timeout: Duration) -> Result<Self> {
+        Self::open_with(lake, memory_limit_mb, timeout, 0).await
+    }
+
+    /// `cache_bytes`: disk cache for a cloud lake's files (0 = none).
+    pub async fn open_with(
+        lake: Lake,
+        memory_limit_mb: usize,
+        timeout: Duration,
+        cache_bytes: u64,
+    ) -> Result<Self> {
         // No file-listing cache: syncs add files to existing tables while a
         // long-running server (MCP) keeps its session; new days must be visible.
-        let mut rt = RuntimeEnvBuilder::new()
-            .with_cache_manager(CacheManagerConfig::default().with_list_files_cache_limit(0));
+        let mut rt = RuntimeEnvBuilder::new().with_cache_manager(
+            CacheManagerConfig::default()
+                .with_list_files_cache_limit(0)
+                // footers of a table's whole history (the default is 50 MB)
+                .with_metadata_cache_limit(METADATA_CACHE),
+        );
         if memory_limit_mb > 0 {
             let bytes = memory_limit_mb
                 .checked_mul(1024 * 1024)
                 .ok_or_else(|| anyhow!("query.memory_limit_mb {memory_limit_mb} is too large"))?;
             rt = rt.with_memory_limit(bytes, 1.0);
         }
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8);
+        // Each partition reads its files one after another. In a bucket that
+        // is mostly waiting, so read more of them at once than there are CPUs.
+        let partitions = if lake.is_remote() { cpus.max(REMOTE_PARTITIONS) } else { cpus };
         let mut config = SessionConfig::new()
             .with_information_schema(true)
             .with_collect_statistics(true)
-            .with_target_partitions(
-                std::thread::available_parallelism().map(|n| n.get()).unwrap_or(8),
-            );
+            .with_target_partitions(partitions);
         {
             let pq = &mut config.options_mut().execution.parquet;
             pq.pushdown_filters = true; // evaluate filters during decode (late materialisation)
@@ -160,9 +201,13 @@ impl Engine {
             .build();
         let ctx = SessionContext::new_with_state(state);
         massive_ta::register_all(&ctx);
+        let models = massive_ml::Store::new(lake.root().join("models"));
+        massive_ml::sql::register_all(&ctx, models.clone());
         let committed = match lake.remote() {
             Some(r) => {
-                let cf = Arc::new(CommittedFiles::new(r.fresh_store()?, r.path("lake")));
+                let cache = crate::cache::FileCache::open(lake.root(), &r.url(), cache_bytes);
+                let cf = CommittedFiles::new(r.fresh_store()?, r.path("lake")).with_cache(cache);
+                let cf = Arc::new(cf);
                 ctx.register_object_store(r.base_url(), cf.clone());
                 Some(cf)
             }
@@ -176,7 +221,9 @@ impl Engine {
             tables: vec![],
             broken: vec![],
             fingerprint: Fingerprint::default(),
+            days: Default::default(),
             committed,
+            models,
         };
         engine.refresh().await?;
         Ok(engine)
@@ -231,7 +278,7 @@ impl Engine {
             }
             None => url.clone(),
         };
-        let schema = opts.infer_schema(&self.ctx.state(), &sample).await?;
+        let schema = numbers_as_numbers(opts.infer_schema(&self.ctx.state(), &sample).await?);
         let config = ListingTableConfig::new(url).with_listing_options(opts).with_schema(schema);
         Ok(Arc::new(ListingTable::try_new(config)?))
     }
@@ -264,11 +311,13 @@ impl Engine {
                     .flat_map(|(t, days)| {
                         days.iter().flat_map(move |(d, e)| {
                             let dir = Lake::partition_rel(t, *d);
-                            e.files.iter().map(move |f| format!("{dir}/{f}"))
+                            // the entry has the total size of its files
+                            let known = e.files.len() == 1 && e.parquet_bytes > 0;
+                            let size = known.then_some(e.parquet_bytes);
+                            e.files.iter().map(move |f| (format!("{dir}/{f}"), size))
                         })
                     })
-                    .map(|rel| remote.path(&rel))
-                    .collect(),
+                    .map(|(rel, size)| (remote.path(&rel), size.filter(|n| *n > 0))),
             );
         }
         let old = std::mem::replace(&mut self.fingerprint, now.clone());
@@ -302,7 +351,10 @@ impl Engine {
                 .get(t)
                 .and_then(|days| days.iter().rev().find(|(_, e)| e.rows > 0).map(|(d, _)| *d))
         };
-        let metas = self.lake.load_table_metas(&todo);
+        // as read for the fingerprint just now
+        let metas = todo
+            .iter()
+            .map(|t| now.tables.get(t)?.as_deref().and_then(|j| serde_json::from_str(j).ok()));
         let built = futures::future::join_all(
             todo.iter().zip(metas).map(|(t, meta)| self.provider(t, meta, latest(t))),
         )
@@ -327,6 +379,13 @@ impl Engine {
         }
         self.tables = tables;
         self.broken = broken;
+        self.days = m
+            .tables
+            .iter()
+            .map(|(t, days)| {
+                (t.clone(), days.iter().filter(|(_, e)| e.rows > 0).map(|(d, _)| *d).collect())
+            })
+            .collect();
         Ok(true)
     }
 
@@ -341,6 +400,12 @@ impl Engine {
     pub fn lake(&self) -> &Lake {
         &self.lake
     }
+    /// Days of `table` that have data, oldest first (from the manifest: no
+    /// query needed).
+    pub fn days(&self, table: &str) -> &[chrono::NaiveDate] {
+        self.days.get(table).map_or(&[], Vec::as_slice)
+    }
+
     pub fn table_names(&self) -> &[String] {
         &self.tables
     }
@@ -376,7 +441,10 @@ impl Engine {
             .with_allow_ddl(false)
             .with_allow_dml(false)
             .with_allow_statements(false);
-        Ok(self.ctx.sql_with_options(sql, opts).await?)
+        self.ctx
+            .sql_with_options(sql, opts)
+            .await
+            .map_err(|e| crate::errors::with_tables(e.into(), self.table_names()))
     }
 
     /// Run read-only SQL, returning at most `max_rows` rows.
@@ -412,16 +480,23 @@ impl Engine {
             }
             Ok::<_, anyhow::Error>(QueryResult { schema, batches, rows, truncated })
         };
-        tokio::time::timeout(self.timeout, fut)
-            .await
-            .map_err(|_| anyhow!("query exceeded {}s timeout", self.timeout.as_secs()))?
+        tokio::time::timeout(self.timeout, fut).await.map_err(|_| {
+            anyhow!(
+                "query exceeded the {}s timeout. Read less: filter on `date` (e.g. `date >= \
+                     DATE '2026-01-01'`; `--from` for bars and analyze) and `ticker`. Or allow \
+                     more time: massive config set query.timeout_secs {}",
+                self.timeout.as_secs(),
+                self.timeout.as_secs() * 5
+            )
+        })?
     }
 
     /// Run read-only SQL and write the full result to `path` (format from extension).
     pub async fn export(&self, sql: &str, path: &Path) -> Result<PathBuf> {
         let format = ExportFormat::from_path(path)?;
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("can't create {}", parent.display()))?;
         }
         let df = self.dataframe(sql).await?;
         let target = path.to_string_lossy().to_string();
@@ -439,6 +514,22 @@ impl Engine {
             .map_err(|_| anyhow!("export exceeded timeout"))??;
         Ok(path.to_path_buf())
     }
+}
+
+/// Tables whose first file was empty store prices as text (see
+/// [`crate::catalog::is_numeric_column`]): read them as numbers.
+fn numbers_as_numbers(schema: SchemaRef) -> SchemaRef {
+    use datafusion::arrow::datatypes::{DataType, Schema};
+    let text = |t: &DataType| matches!(t, DataType::Utf8 | DataType::Utf8View);
+    let fix = |f: &Arc<datafusion::arrow::datatypes::Field>| {
+        if text(f.data_type()) && crate::catalog::is_numeric_column(f.name()) {
+            Arc::new(f.as_ref().clone().with_data_type(DataType::Float64))
+        } else {
+            f.clone()
+        }
+    };
+    let fields: Vec<_> = schema.fields().iter().map(fix).collect();
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
 }
 
 /// Absolute directory path with a trailing separator, for

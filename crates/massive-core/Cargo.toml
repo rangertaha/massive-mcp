@@ -8,6 +8,7 @@ repository.workspace = true
 
 [dependencies]
 massive-ta.workspace = true
+massive-ml.workspace = true
 datafusion.workspace = true
 object_store.workspace = true
 tokio.workspace = true

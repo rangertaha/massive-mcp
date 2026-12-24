@@ -237,7 +237,7 @@ pub async fn run(cfg: &Config, opts: DoctorOptions) -> DoctorReport {
                 Ok(r) => check(
                     "lake",
                     Status::Warn,
-                    format!("{} issue(s) in {} days; run `massive verify`", r.issues.len(), r.days),
+                    format!("{} issue(s) in {} days; run `massive verify`", r.problems(), r.days),
                 ),
                 Err(e) => check("lake", Status::Fail, format!("{e:#}")),
             });

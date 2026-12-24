@@ -200,7 +200,11 @@ fn propose_types(
         .iter()
         .zip(inferred.fields())
         .filter(|(c, _)| forced_type(ds, c).is_none())
-        .map(|(c, f)| (c.clone(), type_tag(&widen(f.data_type())).to_string()))
+        .map(|(c, f)| {
+            let numeric = crate::catalog::is_numeric_column(c);
+            let t = if numeric { DataType::Float64 } else { widen(f.data_type()) };
+            (c.clone(), type_tag(&t).to_string())
+        })
         .collect())
 }
 
@@ -1089,5 +1093,57 @@ mod tests {
             Some(&cancel),
         );
         assert!(format!("{:#}", r.unwrap_err()).contains("cancelled"));
+    }
+
+    /// Sample rows of the flat file documentation. `correction` and prices are
+    /// empty in the first rows, `conditions` starts as a single number.
+    #[test]
+    fn documented_trades_and_quotes_load() {
+        use DataType::{Float64, Utf8};
+        let dir = tempfile::tempdir().unwrap();
+        for (table, csv, types) in [
+            (
+                "options_trades",
+                "ticker,conditions,correction,exchange,price,sip_timestamp,size\n\
+                 O:SPY230327P00390000,232,,312,11.82,1678715620948000000,1\n\
+                 O:SPY230327P00390000,\"209,227\",1,325,11.07,1678716040304000000,15\n",
+                vec![("conditions", Utf8), ("correction", Float64), ("price", Float64)],
+            ),
+            (
+                "stocks_quotes",
+                "Ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,conditions,indicators,participant_timestamp,sequence_number,sip_timestamp,tape,trf_timestamp\n\
+                 MSFT,19,0,0,19,0,0,19,,1679990340007888000,941,1679990340010084598,3,0\n\
+                 MSFT,11,277.01,3,12,275.33,2,\"1,81\",604,1679990400018372096,3886,1679990400018726518,3,0\n",
+                vec![("ticker", Utf8), ("ask_price", Float64), ("indicators", Utf8)],
+            ),
+            (
+                "options_quotes",
+                "ticker,ask_exchange,ask_price,ask_size,bid_exchange,bid_price,bid_size,sequence_number,sip_timestamp\n\
+                 O:SPY241220P00720000,309,326.77,1,309,321.77,1,81779,1680010200067217664\n",
+                vec![("bid_price", Float64), ("sequence_number", Float64)],
+            ),
+            (
+                "us_futures_cme_quotes",
+                "ticker,timestamp,sequence_number,report_sequence,ask_timestamp,ask_price,ask_size,bid_timestamp,bid_price,bid_size,exchange,session_end_date\n\
+                 06EU6,1783983643808176661,23537600,359,1783983643808176661,0.000100000,1,1783874006509146837,,0,4,2026-07-14\n",
+                vec![("bid_price", Float64), ("exchange", Float64)],
+            ),
+            (
+                "us_futures_cme_trades",
+                "ticker,timestamp,sequence_number,report_sequence,price,size,correction,exchange,session_end_date\n\
+                 06EU6,1783987388611835091,23858396,368,0.000100000,1,0,4,2026-07-14\n",
+                vec![("price", Float64), ("size", Float64), ("ticker", Utf8)],
+            ),
+        ] {
+            let ds = crate::catalog::resolve(table).unwrap();
+            let src = dir.path().join("in.csv");
+            std::fs::write(&src, csv).unwrap();
+            let out = dir.path().join(table).join("part.parquet");
+            let stats = convert_file(&ds, &src, &out, &Default::default()).unwrap();
+            assert_eq!(stats.rows as usize, csv.lines().count() - 1, "{table}");
+            for (c, t) in types {
+                assert_eq!(stats.columns[c], type_tag(&t), "{table}.{c}");
+            }
+        }
     }
 }

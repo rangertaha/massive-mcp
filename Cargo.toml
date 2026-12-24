@@ -14,6 +14,8 @@ repository = "https://github.com/rangertaha/massive-mcp"
 massive-core = { path = "crates/massive-core", version = "0.0.4" }
 massive-ta = { path = "crates/massive-ta", version = "0.0.4" }
 massive-mcp = { path = "crates/massive-mcp", version = "0.0.4" }
+massive-ml = { path = "crates/massive-ml", version = "0.0.4" }
+massive-polars = { path = "crates/massive-polars", version = "0.0.4" }
 datafusion = "56"
 object_store = { version = "0.14", default-features = false, features = ["aws", "gcp", "azure", "fs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
@@ -23,7 +25,8 @@ futures = "0.3"
 url = "2"
 async-trait = "0.1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+# exact numbers: a saved model must predict the same after loading
+serde_json = { version = "1", features = ["float_roundtrip"] }
 toml = "0.9"
 toml_edit = "0.25"
 anyhow = "1"
@@ -41,6 +44,10 @@ schemars = "1"
 tempfile = "3"
 fs4 = "1"
 tokio-util = { version = "0.7", features = ["io", "io-util"] }
+nalgebra = { version = "0.34", default-features = false, features = ["std"] }
+rust-stemmers = "1.2"
+strsim = "0.11"
+statrs = { version = "0.18", default-features = false }
 mimalloc = { version = "0.1", default-features = false }
 
 # Performance first: release builds use thin LTO and a single codegen unit.

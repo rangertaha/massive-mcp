@@ -27,6 +27,9 @@ pub enum IssueKind {
     RowMismatch,
     Orphan,
     StaleTmp,
+    /// Cloud: uploaded less than a day ago and not committed, as while another
+    /// sync is running. Not a problem.
+    Uploading,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -44,18 +47,38 @@ pub struct VerifyReport {
     pub files: usize,
     pub rows: u64,
     pub issues: Vec<Issue>,
+    /// A cloud lake: orphans are leftover uploads to delete, not lost days.
+    #[serde(skip)]
+    pub cloud: bool,
 }
 
 impl VerifyReport {
     pub fn ok(&self) -> bool {
-        self.issues.is_empty()
+        self.problems() == 0
+    }
+
+    /// Issues that need attention.
+    pub fn problems(&self) -> usize {
+        self.issues.iter().filter(|i| i.kind != IssueKind::Uploading).count()
+    }
+
+    /// Cloud: tables with leftover uploads, which
+    /// [`Lake::collect_garbage`] deletes.
+    pub fn leftovers(&self) -> BTreeSet<String> {
+        let orphans = self.issues.iter().filter(|i| self.cloud && i.kind == IssueKind::Orphan);
+        orphans.map(|i| i.table.clone()).collect()
     }
 
     /// Days to re-download per table to fix the issues found.
     pub fn repairable(&self) -> BTreeMap<String, BTreeSet<NaiveDate>> {
+        let redownload = |k| match k {
+            IssueKind::Missing | IssueKind::Unreadable | IssueKind::RowMismatch => true,
+            IssueKind::Orphan => !self.cloud,
+            IssueKind::StaleTmp | IssueKind::Uploading => false,
+        };
         let mut out: BTreeMap<String, BTreeSet<NaiveDate>> = BTreeMap::new();
         for i in &self.issues {
-            if let (Some(d), true) = (i.date, i.kind != IssueKind::StaleTmp) {
+            if let (Some(d), true) = (i.date, redownload(i.kind)) {
                 out.entry(i.table.clone()).or_default().insert(d);
             }
         }
@@ -102,8 +125,19 @@ fn disk_dates(lake: &Lake, table: &str) -> BTreeSet<NaiveDate> {
 /// Check the lake. `deep` reads every Parquet footer (row counts, readability);
 /// otherwise only presence is checked (fast).
 pub fn verify(lake: &Lake, deep: bool) -> Result<VerifyReport> {
+    verify_with(lake, deep, &[], &|_, _| {})
+}
+
+/// [`verify`] for some tables (none = all; cloud lakes only, a local lake is
+/// always checked whole). `progress` gets (days checked, days in total).
+pub fn verify_with(
+    lake: &Lake,
+    deep: bool,
+    tables: &[String],
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<VerifyReport> {
     if lake.is_remote() {
-        return verify_remote(lake, deep);
+        return verify_remote(lake, deep, tables, progress);
     }
     let manifest = lake.load_manifest()?;
     let mut r = VerifyReport::default();
@@ -198,101 +232,132 @@ pub fn verify(lake: &Lake, deep: bool) -> Result<VerifyReport> {
 /// [`verify`] for a lake in object storage: every file the manifest commits
 /// must exist with a readable footer (deep); uncommitted uploads are orphans
 /// (normal briefly while a sync uploads; removed by the next sync after a day).
-fn verify_remote(lake: &Lake, deep: bool) -> Result<VerifyReport> {
+fn verify_remote(
+    lake: &Lake,
+    deep: bool,
+    only: &[String],
+    progress: &(dyn Fn(usize, usize) + Sync),
+) -> Result<VerifyReport> {
     let remote = lake.remote().expect("remote lake");
+    let wanted = |t: &str| only.is_empty() || only.iter().any(|o| o == t);
     // list before reading the manifest: a day committed in between is not
     // reported as an orphan
-    let mut objects: BTreeMap<String, u64> = BTreeMap::new();
-    let listed: Vec<_> = remote.list("lake")?;
-    for o in listed {
+    let mut objects: BTreeMap<String, (u64, chrono::DateTime<chrono::Utc>)> = BTreeMap::new();
+    let prefixes: Vec<String> = match only {
+        [] => vec!["lake".into()],
+        tables => tables.iter().map(|t| format!("lake/{t}")).collect(),
+    };
+    for o in prefixes.iter().map(|p| remote.list(p)).collect::<Result<Vec<_>>>()?.concat() {
         if o.location.extension() == Some("parquet") {
             if let Some(rel) = remote.rel(&o.location) {
-                objects.insert(rel, o.size);
+                objects.insert(rel, (o.size, o.last_modified));
             }
         }
     }
     let manifest = lake.load_manifest()?;
     let referenced = manifest.referenced_paths();
-    let mut r = VerifyReport { tables: manifest.tables.len(), ..Default::default() };
-    for (table, entries) in &manifest.tables {
-        for (date, entry) in entries {
-            r.days += 1;
-            if entry.rows == 0 {
-                continue; // an empty day (e.g. no news) has no files
-            }
-            let dir = Lake::partition_rel(table, *date);
-            let issue = |kind, detail: String| Issue {
-                kind,
-                table: table.clone(),
-                date: Some(*date),
-                detail,
-            };
-            if entry.files.is_empty() {
-                r.issues.push(issue(IssueKind::Missing, "manifest lists no files".into()));
-                continue;
-            }
-            let missing: Vec<&String> = entry
-                .files
-                .iter()
-                .filter(|f| !objects.contains_key(&format!("{dir}/{f}")))
-                .collect();
-            if let Some(f) = missing.first() {
-                r.issues.push(issue(
-                    IssueKind::Missing,
-                    format!("{} of {} file(s) missing, e.g. {f}", missing.len(), entry.files.len()),
-                ));
-                continue;
-            }
-            r.files += entry.files.len();
-            if !deep {
-                r.rows += entry.rows;
-                continue;
-            }
-            let mut rows = 0u64;
-            let mut bad = None;
-            for f in &entry.files {
-                let rel = format!("{dir}/{f}");
-                match remote.parquet_rows(&rel, objects[&rel]) {
-                    Ok(n) => rows += n,
-                    Err(e) => {
-                        bad = Some(format!("{f}: {e:#}"));
-                        break;
-                    }
+    let mut r = VerifyReport { cloud: true, ..Default::default() };
+    let mut days = vec![];
+    for (table, entries) in manifest.tables.iter().filter(|(t, _)| wanted(t)) {
+        r.tables += 1;
+        days.extend(entries.iter().map(|(date, e)| (table, *date, e)));
+    }
+    r.days = days.len();
+
+    // One day: (files, rows, issue).
+    let check = |(table, date, entry): &(&String, NaiveDate, &crate::lake::ManifestEntry)| {
+        let issue =
+            |kind, detail| Issue { kind, table: table.to_string(), date: Some(*date), detail };
+        if entry.rows == 0 {
+            return (0, 0, None); // an empty day (e.g. no news) has no files
+        }
+        if entry.files.is_empty() {
+            let i = issue(IssueKind::Missing, "manifest lists no files".to_string());
+            return (0, 0, Some(i));
+        }
+        let dir = Lake::partition_rel(table, *date);
+        let rels: Vec<String> = entry.files.iter().map(|f| format!("{dir}/{f}")).collect();
+        let missing = rels.iter().filter(|p| !objects.contains_key(*p)).count();
+        if missing > 0 {
+            let detail = format!("{missing} of {} file(s) missing", rels.len());
+            return (0, 0, Some(issue(IssueKind::Missing, detail)));
+        }
+        // queries rely on the sizes in the manifest
+        let stored: u64 = rels.iter().map(|p| objects[p].0).sum();
+        if entry.parquet_bytes > 0 && stored != entry.parquet_bytes {
+            let detail =
+                format!("{stored} bytes in storage, manifest says {}", entry.parquet_bytes);
+            return (rels.len(), entry.rows, Some(issue(IssueKind::Unreadable, detail)));
+        }
+        if !deep {
+            return (rels.len(), entry.rows, None);
+        }
+        let mut rows = 0u64;
+        for (rel, f) in rels.iter().zip(&entry.files) {
+            match remote.parquet_rows(rel, objects[rel].0) {
+                Ok(n) => rows += n,
+                Err(e) => {
+                    let i = issue(IssueKind::Unreadable, format!("{f}: {e:#}"));
+                    return (rels.len(), rows, Some(i));
                 }
             }
-            r.rows += rows;
-            if let Some(detail) = bad {
-                r.issues.push(issue(IssueKind::Unreadable, detail));
-            } else if rows != entry.rows {
-                r.issues.push(issue(
-                    IssueKind::RowMismatch,
-                    format!("{rows} rows in storage, manifest says {}", entry.rows),
-                ));
-            }
         }
-    }
-    // uploads nothing references, per day
-    let mut orphans: BTreeMap<(String, Option<NaiveDate>), usize> = BTreeMap::new();
-    for rel in objects.keys().filter(|p| !referenced.contains(*p)) {
-        let mut parts = rel.split('/').skip(1);
-        let table = parts.next().unwrap_or_default().to_string();
-        let date = rel.split('/').find_map(|p| p.strip_prefix("date=")?.parse().ok());
-        *orphans.entry((table, date)).or_default() += 1;
-    }
-    for ((table, date), n) in orphans {
-        r.issues.push(Issue {
-            kind: IssueKind::Orphan,
-            table,
-            date,
-            detail: format!(
-                "{n} uncommitted file(s) in storage (normal while a sync uploads; \
-                 removed by the next sync once a day old)"
-            ),
+        let bad = (rows != entry.rows).then(|| {
+            let detail = format!("{rows} rows in storage, manifest says {}", entry.rows);
+            issue(IssueKind::RowMismatch, detail)
         });
+        (rels.len(), rows, bad)
+    };
+    // Checking a file is one small request, i.e. almost only waiting.
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let done = std::sync::Mutex::new((0usize, &mut r));
+    std::thread::scope(|s| {
+        for _ in 0..if deep { VERIFY_JOBS } else { 1 } {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some(day) = days.get(i) else { break };
+                let (files, rows, issue) = check(day);
+                let mut d = done.lock().unwrap();
+                d.0 += 1;
+                d.1.files += files;
+                d.1.rows += rows;
+                d.1.issues.extend(issue);
+                progress(d.0, days.len());
+            });
+        }
+    });
+
+    // uploads nothing references, per day: (files, any less than a day old)
+    let mut orphans: BTreeMap<(String, Option<NaiveDate>), (usize, bool)> = BTreeMap::new();
+    let now = chrono::Utc::now();
+    let day = chrono::Duration::from_std(crate::remote::ORPHAN_AGE)?;
+    for (rel, (_, modified)) in objects.iter().filter(|(p, _)| !referenced.contains(*p)) {
+        let table = rel.split('/').nth(1).unwrap_or_default().to_string();
+        let date = rel.split('/').find_map(|p| p.strip_prefix("date=")?.parse().ok());
+        let o = orphans.entry((table, date)).or_default();
+        o.0 += 1;
+        o.1 |= now - *modified <= day;
+    }
+    for ((table, date), (n, recent)) in orphans {
+        let (kind, detail) = if recent {
+            (
+                IssueKind::Uploading,
+                format!("{n} file(s) not committed yet: a sync is running, or was interrupted"),
+            )
+        } else {
+            (
+                IssueKind::Orphan,
+                format!("{n} leftover upload(s); harmless, deleted by the next sync or --repair"),
+            )
+        };
+        r.issues.push(Issue { kind, table, date, detail });
     }
     r.issues.sort_by(|a, b| (a.kind, &a.table, a.date).cmp(&(b.kind, &b.table, b.date)));
     Ok(r)
 }
+
+/// Files checked at once by a deep check of a cloud lake.
+const VERIFY_JOBS: usize = 32;
 
 #[cfg(test)]
 mod tests {

@@ -191,9 +191,12 @@ impl FlatFiles {
             async fn fail(&mut self, e: String) -> Option<std::io::Error> {
                 self.inner = None;
                 self.failures += 1;
-                if self.failures > self.retries {
+                // refused or missing: asking again won't help
+                let e_lc = e.to_ascii_lowercase();
+                let hopeless = ["necessary privileges", "403", "forbidden", "not found", "404"];
+                if self.failures > self.retries || hopeless.iter().any(|h| e_lc.contains(h)) {
                     self.done = true;
-                    return Some(io(format!("{e} (after {} attempts)", self.failures)));
+                    return Some(io(format!("{e} (after {} attempt(s))", self.failures)));
                 }
                 let backoff = Duration::from_millis(250 * 2u64.pow(self.failures.min(6)));
                 tracing::warn!(

@@ -90,11 +90,46 @@ const KNOWN: &[Known] = &[
     ("indices_minute", "us_indices/minute_aggs_v1", None, true),
     // Not a flat file: fetched from the REST API (see `news`).
     ("news", crate::news::PREFIX, None, false),
+    // Also from the REST API: one snapshot, replaced on refresh (see `tickers`).
+    ("tickers", crate::tickers::PREFIX, None, false),
 ];
+
+/// Columns that hold numbers in every dataset, whatever a file's first rows
+/// suggest: an empty first file must not turn prices into text.
+pub fn is_numeric_column(name: &str) -> bool {
+    matches!(
+        name,
+        "open"
+            | "high"
+            | "low"
+            | "close"
+            | "volume"
+            | "value"
+            | "price"
+            | "size"
+            | "bid_price"
+            | "bid_size"
+            | "ask_price"
+            | "ask_size"
+            | "dollar_volume"
+            | "settlement_price"
+            // trades and quotes: often empty at the start of a file
+            | "correction"
+            | "exchange"
+            | "ask_exchange"
+            | "bid_exchange"
+            | "tape"
+            | "trf_id"
+            | "sequence_number"
+            | "report_sequence"
+    )
+}
 
 /// All datasets with a friendly name.
 pub fn known() -> Vec<Dataset> {
-    KNOWN.iter().map(|k| from_known(*k)).collect()
+    let rest =
+        crate::rest_tables::TABLES.iter().filter_map(|t| crate::rest_tables::dataset(t.name));
+    KNOWN.iter().map(|k| from_known(*k)).chain(rest).collect()
 }
 
 fn from_known((table, prefix, schema, sort): Known) -> Dataset {
@@ -113,11 +148,30 @@ pub fn table_for_prefix(prefix: &str) -> String {
     name.to_ascii_lowercase()
 }
 
+/// Prefix of a futures table: `us_futures_cme_trades` -> `us_futures_cme/trades_v1`.
+fn futures_prefix(table: &str) -> Option<String> {
+    let (exchange, kind) = table.strip_prefix("us_futures_")?.split_once('_')?;
+    (["cbot", "cme", "comex", "nymex"].contains(&exchange)
+        && ["trades", "quotes", "minute_aggs", "session_aggs"].contains(&kind))
+    .then(|| format!("us_futures_{exchange}/{kind}_v1"))
+}
+
 /// Resolve a user-supplied dataset: either a known table name or a raw S3 prefix.
 pub fn resolve(name_or_prefix: &str) -> Result<Dataset> {
     let s = name_or_prefix.trim().trim_matches('/');
     if let Some(k) = KNOWN.iter().find(|k| k.0 == s || k.1 == s) {
         return Ok(from_known(*k));
+    }
+    if let Some(ds) = crate::rest_tables::dataset(s) {
+        return Ok(ds);
+    }
+    if let Some(prefix) = futures_prefix(s) {
+        return Ok(Dataset {
+            table: s.into(),
+            sort: prefix.contains("aggs"),
+            prefix,
+            csv_schema: None,
+        });
     }
     if s.contains('/') {
         let lower = s.to_ascii_lowercase();
@@ -140,7 +194,7 @@ pub fn resolve(name_or_prefix: &str) -> Result<Dataset> {
     }
     bail!(
         "unknown dataset `{s}`. Use one of: {} — or a raw S3 prefix like `global_crypto/minute_aggs_v1` (see `massive datasets --remote`)",
-        KNOWN.iter().map(|k| k.0).collect::<Vec<_>>().join(", ")
+        known().iter().map(|d| d.table.as_str()).collect::<Vec<_>>().join(", ")
     )
 }
 
@@ -155,6 +209,12 @@ mod tests {
         let d = resolve("global_futures/cme/minute_aggs_v1").unwrap();
         assert_eq!(d.table, "global_futures_cme_minute_aggs");
         assert!(d.sort);
+        for t in ["trades", "quotes", "minute_aggs", "session_aggs"] {
+            let d = resolve(&format!("us_futures_cme_{t}")).unwrap();
+            let raw = resolve(&format!("us_futures_cme/{t}_v1")).unwrap();
+            assert_eq!((d.table, d.prefix, d.sort), (raw.table, raw.prefix, raw.sort));
+        }
+        assert!(resolve("us_futures_lse_trades").is_err());
         assert!(resolve("nope").is_err());
         // a raw prefix can't be smuggled into a built-in table
         assert!(resolve("stocks/day").is_err());

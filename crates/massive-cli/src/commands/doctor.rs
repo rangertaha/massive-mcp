@@ -32,7 +32,8 @@ pub async fn run(a: DoctorArgs, cfg: &Config) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&r)?);
     } else {
         for c in &r.checks {
-            println!("{} {:<22} {}", mark(c.status), c.name, c.detail);
+            let line = format!("{} {:<22} {}", mark(c.status), c.name, c.detail);
+            println!("{}", massive_core::format::wrap(&line, 80, 30));
         }
         if let (Some(acc), true) = (&r.access, a.access) {
             println!("\nplan access (as of {}):", acc.checked_at.format("%Y-%m-%d"));

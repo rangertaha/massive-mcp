@@ -25,6 +25,24 @@ pub struct ResearchArgs {
     pub from: Option<String>,
 }
 
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct IdeasArgs {
+    /// The idea in plain words, e.g. "oversold large caps in an uptrend".
+    pub idea: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct AnalyzeArgs {
+    /// The question in plain words, e.g. "do oil stocks still follow the oil price?".
+    pub question: String,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ModelArgs {
+    /// What to predict or to group, e.g. "size of tomorrow's move of SPY".
+    pub goal: String,
+}
+
 fn user(text: String) -> Vec<PromptMessage> {
     vec![PromptMessage::new_text(Role::User, text)]
 }
@@ -79,6 +97,63 @@ impl MassiveServer {
                 what stands out. Returns are fractions (0.12 = +12%) and price-only \
                 (unadjusted); repeat any split warnings from `notes`.",
             t = tickers.join(", ")
+        ))
+    }
+
+    /// Find stocks that match an idea described in plain words.
+    #[prompt(name = "find_ideas")]
+    async fn find_ideas(&self, Parameters(a): Parameters<IdeasArgs>) -> Vec<PromptMessage> {
+        user(format!(
+            "Find US stocks matching this idea: {idea}\n\
+             1. Turn it into 1-4 conditions on columns and indicators. Use list_indicators \
+                {{\"search\": \"...\"}} if unsure of a name. Say which part of the idea the \
+                data can't express (there are no fundamentals).\n\
+             2. Call screen {{\"conditions\": [...], \"limit\": 25}}. If nothing matches, \
+                loosen one condition and say which.\n\
+             3. Call analyze_tickers for the best 5-10 with \"from\": \"1y\".\n\
+             4. Present a table (ticker, close, the screened values, 1-year return, max \
+                drawdown), the exact conditions and day used, and any `warnings`. This is a \
+                filter on past prices, not advice.",
+            idea = a.idea.trim()
+        ))
+    }
+
+    /// Answer a quantitative question with SQL: statistics, tests, matrices, calculus.
+    #[prompt(name = "analyze_question")]
+    async fn analyze_question(&self, Parameters(a): Parameters<AnalyzeArgs>) -> Vec<PromptMessage> {
+        user(format!(
+            "Answer this question with the market data: {q}\n\
+             1. Say in one sentence what would be measured, and on which tickers and days. Call \
+                list_datasets if unsure what there is, find_tickers for names.\n\
+             2. Read guide {{\"topic\": \"recipes\", \"search\": \"...\"}} for a similar query, and \
+                search guide {{\"topic\": \"functions\", \"search\": \"...\"}} for the statistic.\n\
+             3. Build the query in steps (values per row, then the summary) and check each: \
+                number of rows, missing values, split-like jumps in unadjusted prices.\n\
+             4. Where the answer could be chance, run a test (t_test, corr_test, mann_whitney, \
+                ljung_box) and give its p-value. If you tried several variants, say so.\n\
+             5. Report the answer first, then the numbers, the period, the number of \
+                observations, the final SQL and what the data can't show.",
+            q = a.question.trim()
+        ))
+    }
+
+    /// Train, test and judge a model on market data.
+    #[prompt(name = "build_model")]
+    async fn build_model(&self, Parameters(a): Parameters<ModelArgs>) -> Vec<PromptMessage> {
+        user(format!(
+            "Build a model for this goal: {goal}\n\
+             1. Define the target (with lead(...) if it is in the future; gap_days = the days it \
+                looks ahead) and 3-10 features that only use the past.\n\
+             2. Look at the features with describe(...): missing values, constant columns, \
+                outliers.\n\
+             3. Call train_model with a simple kind first (linear or logistic), then boost with \
+                the same sql. Use neural only if boost clearly beats the simple one.\n\
+             4. Compare the test metrics with the baseline (r2 0, auc 0.5, baseline_accuracy). A \
+                result that is too good (r2 above 0.5 on returns) nearly always means a feature \
+                that sees the future: check for it.\n\
+             5. Report test metrics, not training metrics, the importance of each feature, the \
+                period, and whether the model is any better than the baseline. It is not advice.",
+            goal = a.goal.trim()
         ))
     }
 

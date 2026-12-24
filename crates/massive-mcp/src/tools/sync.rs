@@ -6,7 +6,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use massive_core::catalog::{self, Dataset};
 use massive_core::sync::{local_datasets, Progress, SyncPlan};
-use massive_core::{SyncRequest, Syncer};
+use massive_core::{tickers, SyncRequest, Syncer};
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::schemars::{self, JsonSchema};
 use rmcp::{tool, tool_router};
@@ -31,18 +31,18 @@ fn cap_bytes(gb: f64) -> u64 {
     }
 }
 
-fn gib(bytes: u64) -> f64 {
+pub(crate) fn gib(bytes: u64) -> f64 {
     (bytes as f64 / GIB * 1000.0).round() / 1000.0
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct SyncArgs {
     /// Dataset: table name (`stocks_day`, `stocks_minute`, `options_day`, ..., or `news`
-    /// for news articles from the REST API) or raw S3 prefix from list_remote_datasets
+    /// for news articles, `tickers` for ticker names and types) or raw S3 prefix from list_remote_datasets
     /// (e.g. `us_futures_cme/minute_aggs_v1`).
     pub dataset: String,
-    /// Start date YYYY-MM-DD (inclusive).
-    pub from: String,
+    /// Start date YYYY-MM-DD (inclusive). Required, except for `tickers`, which has no history.
+    pub from: Option<String>,
     /// End date YYYY-MM-DD (inclusive, default today).
     pub to: Option<String>,
     /// Re-download days already present.
@@ -88,6 +88,8 @@ pub enum AssetClass {
     Crypto,
     Forex,
     News,
+    /// Ticker names, types and exchanges.
+    Reference,
     Other,
 }
 
@@ -135,7 +137,7 @@ pub struct RemoteDataset {
     /// Whether this table already exists locally.
     pub local: bool,
     /// `flat_files` (daily files, size known in advance) or `rest_api`
-    /// (fetched page by page, e.g. news).
+    /// (fetched page by page: news, tickers).
     pub source: Source,
 }
 
@@ -281,7 +283,8 @@ impl MassiveServer {
         let to = to.unwrap_or_else(Self::today);
         let mut out = vec![];
         for (ds, first) in targets {
-            let Some(from) = from.or(first) else {
+            let snapshot = tickers::is_snapshot(&ds.prefix).then_some(to);
+            let Some(from) = from.or(first).or(snapshot) else {
                 return Err(format!("`{}` has no local data; give `from`", ds.table));
             };
             let req = SyncRequest { dataset: ds.clone(), from, to, force: false };
@@ -379,7 +382,7 @@ impl MassiveServer {
 impl MassiveServer {
     #[tool(
         annotations(title = "List remote datasets", read_only_hint = true, open_world_hint = true),
-        description = "List datasets available to download (Massive flat files, plus `news` from the REST API) and whether each exists locally. \
+        description = "List datasets available to download (Massive flat files, plus `news` and `tickers` from the REST API) and whether each exists locally. \
         Stocks, options, indices and futures are US markets only; crypto and forex are global. There is no \
         non-US exchange data: use US-listed ADRs/ETFs as proxies for other markets."
     )]
@@ -415,6 +418,22 @@ impl MassiveServer {
                 market: Market::Us,
                 prefix: massive_core::news::PREFIX.into(),
                 table: "news".into(),
+                source: Source::RestApi,
+            }))
+            .chain(std::iter::once(RemoteDataset {
+                local: local.iter().any(|t| t == "tickers"),
+                asset_class: AssetClass::Reference,
+                market: Market::Other,
+                prefix: tickers::PREFIX.into(),
+                table: "tickers".into(),
+                source: Source::RestApi,
+            }))
+            .chain(massive_core::rest_tables::TABLES.iter().map(|t| RemoteDataset {
+                local: local.iter().any(|l| l == t.name),
+                asset_class: AssetClass::Reference,
+                market: Market::Us,
+                prefix: format!("reference/{}", t.name),
+                table: t.name.into(),
                 source: Source::RestApi,
             }))
             .collect();
@@ -538,20 +557,20 @@ impl MassiveServer {
 
 impl MassiveServer {
     fn request(&self, a: &SyncArgs) -> Result<SyncRequest, String> {
-        let from = parse_date("from", &a.from)?;
+        let dataset = catalog::resolve(&a.dataset).map_err(e)?;
         let to = match a.to.as_deref() {
             Some(s) => parse_date("to", s)?,
             None => Self::today(),
         };
+        let from = match a.from.as_deref() {
+            Some(s) => parse_date("from", s)?,
+            None if tickers::is_snapshot(&dataset.prefix) => to,
+            None => return Err(format!("`from` is required for `{}`", dataset.table)),
+        };
         if from > to {
             return Err("`from` must be <= `to`".into());
         }
-        Ok(SyncRequest {
-            dataset: catalog::resolve(&a.dataset).map_err(e)?,
-            from,
-            to,
-            force: a.force,
-        })
+        Ok(SyncRequest { dataset, from, to, force: a.force })
     }
 }
 
