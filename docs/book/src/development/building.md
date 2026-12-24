@@ -31,6 +31,8 @@ The toolchain is pinned in `rust-toolchain.toml` (Rust 1.95).
 |---|---|
 | `massive-core` | Config, dataset catalog, Flat Files client, streaming CSV→Parquet converter, lake and manifest, sync/backfill, backup, DataFusion engine |
 | `massive-ta` | 307 indicators in pure Rust, registry, SQL window functions, SQL builder |
+| `massive-ml` | SQL functions for statistics, matrices, calculus, text and machine learning; models |
+| `massive-polars` | Query results as Polars DataFrames, Polars SQL |
 | `massive-mcp` | MCP server: one module per tool group, agent context resources |
 | `massive-cli` | The `massive` binary: one module per subcommand |
 
@@ -66,6 +68,17 @@ never touched. About 100 MB is downloaded. Covered, in
   output schemas, resources, queries (MCP results equal CLI results), row
   cap, summaries, `get_bars` indicators, and a background backfill job whose
   new days the running server then sees.
+
+**Analysis tests** (`analysis_e2e.rs`) run on **your configured lake**, local
+or in a bucket, and only read it. They ask what mathematicians, technical
+analysts and traders ask, for every indicator and every read-only tool, and
+in workflows of several steps. Expected values are recomputed from raw prices
+or follow from identities such as put-call parity. They need the days from
+January to September 2026; a case whose table is missing is skipped and listed.
+
+```sh
+make e2e-analysis
+```
 
 ## Useful test commands
 

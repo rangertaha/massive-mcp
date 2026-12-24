@@ -25,6 +25,8 @@ Resources hold the detail and can be read on demand:
 | `massive://guide` | Data model, performance rules, indicator usage with examples, download workflow |
 | `massive://schema` | Live list of local tables, columns and date coverage |
 | `massive://indicators` | Every indicator SQL function with its signature |
+| `massive://functions` | SQL functions for statistics, tests, matrices, calculus, probability, text and models |
+| `massive://recipes` | Complete queries for common analyses, each run by the test suite |
 | `massive://access` | Which datasets and date ranges the user's plan includes |
 | `massive://table/{name}` | One table (template): columns, coverage, five sample rows |
 
@@ -43,7 +45,7 @@ resource and `list_remote_datasets` (a `coverage` note plus `asset_class` and
 
 ## Built-in prompts
 
-Clients that support MCP prompts (e.g. as slash commands) offer three
+Clients that support MCP prompts (e.g. as slash commands) offer six
 ready-made workflows. Each tells the agent which tools to call, in what
 order, and how to present the answer:
 
@@ -51,6 +53,9 @@ order, and how to present the answer:
 |---|---|---|
 | `market_brief` | `date`, `table` | Market overview plus oversold / overbought RSI screens for one day |
 | `research_tickers` | `tickers` (comma-separated), `from` | `analyze_tickers` plus latest technicals (RSI, SMA 50/200, MACD) per ticker |
+| `find_ideas` | `idea` (plain words) | Turns the idea into `screen` conditions, then compares the best matches |
+| `analyze_question` | `question` (plain words) | Finds a similar recipe and the functions, builds the query in steps, tests whether the answer could be chance |
+| `build_model` | `goal` (plain words) | Simple model first, then trees; judged on unseen days against a baseline |
 | `data_health` | — | `doctor`, `verify_lake`, `find_gaps`, and what to fix |
 
 ## Structured results

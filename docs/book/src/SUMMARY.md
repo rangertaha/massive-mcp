@@ -16,6 +16,8 @@
 - [Live feeds](guide/live.md)
 - [Querying with SQL](guide/querying.md)
 - [Technical indicators](guide/indicators.md)
+- [Statistics, machine learning and models](guide/models.md)
+- [Polars and Python](guide/polars.md)
 - [Storage and backups](guide/storage.md)
 - [Configuration reference](guide/configuration.md)
 
@@ -37,6 +39,7 @@
 
 - [CLI](reference/cli.md)
 - [Indicator catalog](reference/indicator-catalog.md)
+- [Function catalog](reference/function-catalog.md)
 - [Indicator conventions and differences](reference/indicator-notes.md)
 - [Lake layout](reference/lake-layout.md)
 - [Architecture](reference/architecture.md)

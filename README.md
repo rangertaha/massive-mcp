@@ -10,9 +10,14 @@ over MCP.
 
 - Stocks, options, futures, indices, crypto and forex: daily and minute
   bars, trades and quotes
+- News articles, and ticker names, types and exchanges
 - Streamed straight to Parquet, resumable, parallel; backfill fills any gaps
 - SQL with [DataFusion](https://datafusion.apache.org) plus 307 indicators
   (RSI, MACD, Bollinger, candlestick patterns, …)
+- SQL functions for statistics, tests, matrices and eigenvalues, calculus,
+  probability, option pricing, 3D, text and sentiment
+- Train, save and run models: linear, boosted trees, neural network, k-means
+- Polars and Python: any query as a DataFrame
 - MCP server for Claude and other agents
 - One binary for Linux, macOS and Windows
 
