@@ -2,11 +2,12 @@
 
 1. Bump `version` under `[workspace.package]` in the root `Cargo.toml`.
 2. Commit and push to `main`.
-3. Tag with `v` + that version and push the tag:
+3. Tag with `v` + that version push the tag and start the release:
 
 ```sh
 git tag v0.0.2
 git push origin v0.0.2
+gh workflow run release.yml --ref v0.0.2 -f tag=v0.0.2
 ```
 
 The **Release** workflow then:
@@ -20,5 +21,5 @@ The **Release** workflow then:
 Tags with a suffix (`v0.1.0-rc.1`) become pre-releases. A release can be
 rebuilt from the Actions tab (*Release → Run workflow*, with the tag).
 
-Documentation is deployed to GitHub Pages by the **Docs** workflow on every
-push to `main` that changes `docs/`.
+Documentation is deployed to GitHub Pages by the **Docs** workflow, which
+is also started by hand.
