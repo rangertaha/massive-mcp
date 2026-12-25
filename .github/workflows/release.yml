@@ -1,13 +1,12 @@
 name: Release
 
-# Push a version tag to build and publish a release:
+# Run by hand on a version tag to build and publish a release:
 #   git tag v0.1.0 && git push origin v0.1.0
+#   gh workflow run release.yml --ref v0.1.0 -f tag=v0.1.0
 # The tag must match `version` in the workspace Cargo.toml.
 # Tags with a pre-release suffix (v0.2.0-rc.1) are published as pre-releases.
 
 on:
-  push:
-    tags: ["v[0-9]+.[0-9]+.[0-9]+*"]
   workflow_dispatch:
     inputs:
       tag:
@@ -172,12 +171,12 @@ jobs:
           fi
 
   # The crates go to crates.io in dependency order (cargo publish
-  # --workspace) once the tests pass. Tag pushes only, not manual rebuilds,
+  # --workspace) once the tests pass. Only when the run is started on the tag, not for a rebuild,
   # and only while the repo is public.
   crates:
     name: Publish to crates.io
     needs: check
-    if: github.event_name == 'push' && !github.event.repository.private
+    if: github.ref_type == 'tag' && !github.event.repository.private
     runs-on: ubuntu-latest
     timeout-minutes: 120
     environment:

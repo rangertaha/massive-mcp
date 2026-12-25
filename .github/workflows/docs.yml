@@ -4,9 +4,6 @@ name: Docs
 # One-time setup: repo Settings -> Pages -> Source: "GitHub Actions".
 
 on:
-  push:
-    branches: [main]
-    paths: ["docs/**", "crates/**", ".github/workflows/docs.yml"]
   workflow_dispatch:
 
 permissions:
