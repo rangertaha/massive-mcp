@@ -135,6 +135,16 @@ pub struct MarketOverview {
 /// relative to the prior 20-day average.
 pub async fn market_overview(engine: &Engine, req: &MarketRequest) -> Result<MarketOverview> {
     check_table(engine, &req.table)?;
+    anyhow::ensure!(
+        req.table.ends_with("_day") || req.table.ends_with("_session_aggs"),
+        "a market overview needs a daily table, such as stocks_day; `{}` isn't one",
+        req.table
+    );
+    anyhow::ensure!(
+        !req.table.contains("indices"),
+        "`{}` has no volume, which a market overview needs",
+        req.table
+    );
     check_finite("min_price", req.min_price)?;
     check_finite("min_volume", req.min_volume)?;
     let (date, prev) = trading_day(engine, &req.table, req.date).await?;
