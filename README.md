@@ -28,7 +28,7 @@ Set `VERSION` to the [latest release](https://github.com/rangertaha/massive-mcp/
 **Linux** (x86_64 or ARM64):
 
 ```sh
-VERSION=0.0.5
+VERSION=0.0.6
 NAME=massive-$VERSION-$(uname -m)-unknown-linux-gnu
 curl -sSL https://github.com/rangertaha/massive-mcp/releases/download/v$VERSION/$NAME.tar.gz | tar xz
 mkdir -p ~/.local/bin && mv $NAME/massive ~/.local/bin/ && rm -rf $NAME
@@ -41,7 +41,7 @@ If `massive` isn't found, add `~/.local/bin` to your PATH:
 **Windows** (PowerShell):
 
 ```powershell
-$Version = "0.0.5"
+$Version = "0.0.6"
 $Name = "massive-$Version-x86_64-pc-windows-msvc"
 $Dir = "$env:LOCALAPPDATA\Programs\massive"
 Invoke-WebRequest "https://github.com/rangertaha/massive-mcp/releases/download/v$Version/$Name.zip" -OutFile "$env:TEMP\$Name.zip"

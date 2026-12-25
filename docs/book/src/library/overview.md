@@ -14,8 +14,8 @@ The crates are on crates.io:
 
 ```toml
 [dependencies]
-massive-ta   = "0.0.5"
-massive-core = "0.0.5"
+massive-ta   = "0.0.6"
+massive-core = "0.0.6"
 tokio  = { version = "1", features = ["full"] }   # massive-core is async
 anyhow = "1"
 ```
@@ -23,7 +23,7 @@ anyhow = "1"
 `massive-ta` without DataFusion (pure computation, no dependencies):
 
 ```toml
-massive-ta = { version = "0.0.5", default-features = false }
+massive-ta = { version = "0.0.6", default-features = false }
 ```
 
 The workspace pins Rust 1.95 (`rust-toolchain.toml`); use the same or newer.
