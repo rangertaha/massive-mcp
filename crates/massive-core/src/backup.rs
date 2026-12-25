@@ -2,7 +2,7 @@
 //!
 //! Used by `massive backup`, `massive restore` and `massive storage move`.
 //!
-//! - Copies `lake/` and `state/` (never `tmp/`; `exports/` optionally).
+//! - Copies `lake/`, `state/` and `models/` (never `tmp/`; `exports/` optionally).
 //! - A file is copied when the destination is missing or differs in size or
 //!   modification time; mtimes are preserved so re-runs are cheap.
 //! - Each file is written to `*.partial` then renamed. The manifest is read
@@ -52,6 +52,16 @@ struct Marker {
     completed_at: chrono::DateTime<Utc>,
     files: usize,
     bytes: u64,
+}
+
+/// What makes up the data in `root`. Models only if there are any, so that
+/// `delete` with a source from before models existed doesn't remove them.
+fn data_dirs(root: &Path) -> Vec<&'static str> {
+    let mut dirs = vec!["lake", "state"];
+    if root.join("models").is_dir() {
+        dirs.push("models");
+    }
+    dirs
 }
 
 /// Files under `root/<dir>` relative to `root`.
@@ -135,7 +145,7 @@ pub fn mirror(
         !da.starts_with(&sa) && !sa.starts_with(&da),
         "source and destination must not contain each other"
     );
-    let mut dirs = vec!["lake", "state"];
+    let mut dirs = data_dirs(src);
     if opts.include_exports {
         dirs.push("exports");
     }
@@ -238,7 +248,7 @@ pub fn mirror(
 
 /// (files, bytes) stored under the lake and state dirs.
 pub fn usage(root: &Path) -> Result<(usize, u64)> {
-    let files = walk(root, &["lake", "state"])?;
+    let files = walk(root, &data_dirs(root))?;
     let mut bytes = 0;
     for f in &files {
         bytes += fs::metadata(root.join(f))?.len();
@@ -254,7 +264,7 @@ pub fn plan_bytes(src: &Path, dst: &Path, opts: &MirrorOptions) -> Result<u64> {
 
 /// Check that `dst` holds a complete copy of `src` (same file set and sizes).
 pub fn verify(src: &Path, dst: &Path) -> Result<()> {
-    let dirs = ["lake", "state"];
+    let dirs = data_dirs(src);
     let lock = Path::new("state").join("manifest.lock");
     let a: Vec<PathBuf> = walk(src, &dirs)?.into_iter().filter(|p| *p != lock).collect();
     let b: std::collections::HashSet<_> = walk(dst, &dirs)?.into_iter().collect();
@@ -346,6 +356,24 @@ mod tests {
         let forced = MirrorOptions { delete: true, force: true, ..Default::default() };
         mirror(small.path(), bk.path(), &forced, &|_| {}).unwrap();
         assert_eq!(walk(bk.path(), &["lake"]).unwrap().len(), 1);
+    }
+
+    /// Models are only on this computer: a move must take them along.
+    #[test]
+    fn models_are_copied() {
+        let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        put(a.path(), "state/manifest.json", "{}");
+        put(a.path(), "models/m.json", "1");
+        mirror(a.path(), b.path(), &MirrorOptions::default(), &|_| {}).unwrap();
+        verify(a.path(), b.path()).unwrap();
+        fs::remove_file(b.path().join("models/m.json")).unwrap();
+        assert!(verify(a.path(), b.path()).is_err());
+        // a source from before there were models doesn't delete any
+        put(b.path(), "models/n.json", "1");
+        fs::remove_dir_all(a.path().join("models")).unwrap();
+        let o = MirrorOptions { delete: true, force: true, ..Default::default() };
+        mirror(a.path(), b.path(), &o, &|_| {}).unwrap();
+        assert!(b.path().join("models/n.json").exists());
     }
 
     #[test]
