@@ -3,7 +3,7 @@ resolver = "2"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.0.5"
+version = "0.0.6"
 edition = "2021"
 license = "GPL-3.0-or-later"
 repository = "https://github.com/rangertaha/massive-mcp"
@@ -11,11 +11,11 @@ repository = "https://github.com/rangertaha/massive-mcp"
 [workspace.dependencies]
 # The internal crates carry a version as well as a path so they can be
 # published to crates.io; keep it in step with [workspace.package].
-massive-core = { path = "crates/massive-core", version = "0.0.5" }
-massive-ta = { path = "crates/massive-ta", version = "0.0.5" }
-massive-mcp = { path = "crates/massive-mcp", version = "0.0.5" }
-massive-ml = { path = "crates/massive-ml", version = "0.0.5" }
-massive-polars = { path = "crates/massive-polars", version = "0.0.5" }
+massive-core = { path = "crates/massive-core", version = "0.0.6" }
+massive-ta = { path = "crates/massive-ta", version = "0.0.6" }
+massive-mcp = { path = "crates/massive-mcp", version = "0.0.6" }
+massive-ml = { path = "crates/massive-ml", version = "0.0.6" }
+massive-polars = { path = "crates/massive-polars", version = "0.0.6" }
 datafusion = "56"
 object_store = { version = "0.14", default-features = false, features = ["aws", "gcp", "azure", "fs"] }
 reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "http2"] }
