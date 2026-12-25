@@ -68,9 +68,12 @@ pub async fn run(a: BackfillArgs, cfg: &Config) -> Result<()> {
         println!(
             "{:<20} {} file(s) missing, {}",
             ds.table,
-            plan.files_to_fetch,
+            plan.files_to_fetch - plan.refresh.len(),
             human_bytes(plan.download_bytes)
         );
+        if !plan.refresh.is_empty() {
+            println!("    {} recent day(s) to refresh", plan.refresh.len());
+        }
         for (x, y) in plan.missing_ranges().iter().take(10) {
             if x == y {
                 println!("    {x}");

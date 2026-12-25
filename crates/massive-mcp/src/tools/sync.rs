@@ -66,6 +66,9 @@ pub struct PlanOutput {
     pub to: String,
     pub files_to_fetch: usize,
     pub files_up_to_date: usize,
+    /// Days already here that are fetched again because they may have changed
+    /// (recent news); not a gap.
+    pub refresh_days: usize,
     pub download_gib: f64,
     /// Missing (or changed) days grouped into consecutive ranges.
     pub missing: Vec<DateRange>,
@@ -210,6 +213,7 @@ fn plan_output(p: &SyncPlan, cap_gib: f64) -> PlanOutput {
         to: p.to.to_string(),
         files_to_fetch: p.files_to_fetch,
         files_up_to_date: p.files_up_to_date,
+        refresh_days: p.refresh.len(),
         download_gib: gib(p.download_bytes),
         outside_plan: p.outside_plan,
         access_note: p.access_note.clone(),
