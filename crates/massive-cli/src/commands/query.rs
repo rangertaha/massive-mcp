@@ -12,6 +12,7 @@ use super::{note, parse_date, print_rows};
 #[derive(Args)]
 pub struct QueryArgs {
     /// SQL to run; reads stdin if `-`.
+    #[arg(allow_hyphen_values = true)]
     sql: String,
     /// table (fits 80 columns, numbers rounded); csv, json or arrow (exact).
     #[arg(short, long, default_value = "table")]
