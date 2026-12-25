@@ -33,6 +33,9 @@ fn clean(s: &str) -> String {
         "This feature is not implemented: ",
     ];
     let mut s = s.trim();
+    while let Some(rest) = s.strip_prefix("IO error: ").filter(|r| r.starts_with("IO error: ")) {
+        s = rest;
+    }
     while let Some(rest) = PREFIXES.iter().find_map(|p| s.strip_prefix(p)) {
         s = rest.trim();
     }
@@ -46,8 +49,13 @@ fn clean(s: &str) -> String {
                  {0}(...) OVER (PARTITION BY ticker ORDER BY window_start)",
                 f.0
             ),
-            false => format!("unknown function `{}`", f.0),
+            false => unknown_function(f.0),
         };
+    }
+    // our own functions say what is wrong; the engine wraps that in advice
+    if let Some((_, rest)) = s.split_once("user-defined coercion failed with: ") {
+        let end = rest.find("No function matches the given name").unwrap_or(rest.len());
+        return clean(rest[..end].trim().trim_end_matches('.'));
     }
     if let Some((name, _)) = s
         .strip_prefix("Function '")
@@ -82,6 +90,26 @@ fn clean(s: &str) -> String {
     match s.strip_prefix("table '").and_then(|x| x.strip_suffix("' not found")) {
         Some(t) => format!("unknown table `{t}`"),
         None => s,
+    }
+}
+
+/// Names functions that contain the unknown name, or part of it.
+fn unknown_function(name: &str) -> String {
+    let catalog = massive_ml::sql::catalog();
+    let known = catalog.iter().map(|f| f.1.split('(').next().unwrap_or_default());
+    let parts: Vec<&str> = name.split('_').filter(|p| p.len() > 2).collect();
+    let mut like: Vec<(usize, &str)> = known
+        .map(|k| {
+            let hits = parts.iter().filter(|p| k.contains(**p)).count();
+            (hits + 2 * usize::from(k.contains(name) || name.contains(k)), k)
+        })
+        .filter(|k| k.0 > 0)
+        .collect();
+    like.sort_by_key(|k| (std::cmp::Reverse(k.0), k.1.len()));
+    let like: Vec<&str> = like.into_iter().take(4).map(|k| k.1).collect();
+    match like.is_empty() {
+        true => format!("unknown function `{name}`"),
+        false => format!("unknown function `{name}`; similar: {}", like.join(", ")),
     }
 }
 
@@ -166,11 +194,24 @@ mod tests {
                  use date_part(String, Date), date_part(String, Time)",
             ),
             (
+                "Error during planning: Function 't_test' user-defined coercion failed with: \
+                 Error during planning: `mean` has the wrong type; use t_test(x[], mean=0). No \
+                 function matches the given name and argument types 't_test(Utf8)'.",
+                "`mean` has the wrong type; use t_test(x[], mean=0)",
+            ),
+            (
+                "IO error: IO error: No space left on device",
+                "IO error: No space left on device",
+            ),
+            (
                 "Error during planning: DDL not supported: DropTable",
                 "not supported: the lake is read-only, use a SELECT query",
             ),
         ] {
             assert_eq!(clean(raw), want);
         }
+        let m = clean("Error during planning: Invalid function 'eigen_vectors'.");
+        assert!(m.contains("similar: ") && m.contains("eigenvector"), "{m}");
+        assert_eq!(clean("Invalid function 'zzz'."), "unknown function `zzz`");
     }
 }

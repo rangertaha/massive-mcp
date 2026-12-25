@@ -91,7 +91,11 @@ impl BarsQuery {
         let ts = &w.order_by;
         let mut cols = vec!["ticker".to_string(), ts.clone()];
         if self.ohlcv {
-            cols.extend(["open", "high", "low", "close", "volume"].map(String::from));
+            cols.extend(["open", "high", "low", "close"].map(String::from));
+            // indices are calculated, not traded
+            if !self.table.contains("indices") {
+                cols.push("volume".into());
+            }
         }
         let mut seen: std::collections::HashSet<String> =
             ["ticker", "window_start", "open", "high", "low", "close", "volume", "date"]
@@ -288,5 +292,13 @@ mod tests {
         let out = n(&["x", "x_2", "x", "x"]);
         let set: std::collections::HashSet<_> = out.iter().collect();
         assert_eq!(set.len(), 4, "{out:?}");
+    }
+
+    #[test]
+    fn index_tables_have_no_volume() {
+        for (table, volume) in [("indices_day", false), ("stocks_day", true)] {
+            let sql = BarsQuery::new(table).to_sql().unwrap();
+            assert_eq!(sql.contains("volume"), volume, "{sql}");
+        }
     }
 }

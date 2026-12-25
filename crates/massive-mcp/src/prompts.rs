@@ -20,7 +20,7 @@ pub struct MarketBriefArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ResearchArgs {
     /// Comma-separated tickers, e.g. "AAPL,MSFT".
-    pub tickers: String,
+    pub tickers: Option<String>,
     /// Start date YYYY-MM-DD (default: one year back).
     pub from: Option<String>,
 }
@@ -28,19 +28,24 @@ pub struct ResearchArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct IdeasArgs {
     /// The idea in plain words, e.g. "oversold large caps in an uptrend".
-    pub idea: String,
+    pub idea: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct AnalyzeArgs {
     /// The question in plain words, e.g. "do oil stocks still follow the oil price?".
-    pub question: String,
+    pub question: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
 pub struct ModelArgs {
     /// What to predict or to group, e.g. "size of tomorrow's move of SPY".
-    pub goal: String,
+    pub goal: Option<String>,
+}
+
+/// Some apps run a prompt without asking for its argument.
+fn given<'a>(arg: &'a Option<String>, missing: &'a str) -> &'a str {
+    arg.as_deref().map(str::trim).filter(|a| !a.is_empty()).unwrap_or(missing)
 }
 
 fn user(text: String) -> Vec<PromptMessage> {
@@ -77,10 +82,14 @@ impl MassiveServer {
     ) -> Vec<PromptMessage> {
         let tickers: Vec<String> = a
             .tickers
+            .unwrap_or_default()
             .split(|c: char| c == ',' || c.is_whitespace())
             .filter(|t| !t.is_empty())
             .map(|t| format!("\"{}\"", t.to_ascii_uppercase()))
             .collect();
+        if tickers.is_empty() {
+            return user("Ask me which tickers to research, then compare them.".into());
+        }
         let from = a.from.map(|d| format!(", \"from\": \"{d}\"")).unwrap_or_default();
         user(format!(
             "Research these tickers: [{t}].\n\
@@ -114,7 +123,7 @@ impl MassiveServer {
              4. Present a table (ticker, close, the screened values, 1-year return, max \
                 drawdown), the exact conditions and day used, and any `warnings`. This is a \
                 filter on past prices, not advice.",
-            idea = a.idea.trim()
+            idea = given(&a.idea, "ask me for the idea first")
         ))
     }
 
@@ -133,7 +142,7 @@ impl MassiveServer {
                 ljung_box) and give its p-value. If you tried several variants, say so.\n\
              5. Report the answer first, then the numbers, the period, the number of \
                 observations, the final SQL and what the data can't show.",
-            q = a.question.trim()
+            q = given(&a.question, "ask me for the question first")
         ))
     }
 
@@ -153,7 +162,7 @@ impl MassiveServer {
                 that sees the future: check for it.\n\
              5. Report test metrics, not training metrics, the importance of each feature, the \
                 period, and whether the model is any better than the baseline. It is not advice.",
-            goal = a.goal.trim()
+            goal = given(&a.goal, "ask me what to predict first")
         ))
     }
 

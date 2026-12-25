@@ -156,27 +156,27 @@ fn status(cfg: &Config) -> Result<()> {
         t.map(|t| t.format("%Y-%m-%d %H:%M:%S UTC").to_string()).unwrap_or_else(|| "-".into())
     };
     println!("updated:    {}", fmt(s.updated));
-    println!("last write: {}   next: {}", fmt(s.last_flush), fmt(s.next_flush));
+    println!("last write: {}", fmt(s.last_flush));
+    println!("next write: {}", fmt(s.next_flush));
     println!("files:      {}", s.files_written);
     if let Some(e) = &s.last_flush_error {
         println!("last error: {e}");
     }
     println!();
     println!(
-        "{:<16} {:<5} {:>10} {:>12} {:>10} {:>8} {:>5}  last event",
-        "feed", "conn", "messages", "rows written", "buffered", "skipped", "reconn"
+        "{:<14} {:<4} {:>11} {:>8} {:>7} {:>6}  last data (UTC)",
+        "feed", "conn", "written", "buffered", "skipped", "reconn"
     );
     for f in &s.feeds {
         println!(
-            "{:<16} {:<5} {:>10} {:>12} {:>10} {:>8} {:>5}  {}",
+            "{:<14} {:<4} {:>11} {:>8} {:>7} {:>6}  {}",
             f.feed,
             if f.connected { "yes" } else { "no" },
-            f.messages,
             f.rows_written,
             f.rows_buffered,
             f.rows_skipped,
             f.reconnects,
-            fmt(f.last_event)
+            f.last_event.map_or("-".into(), |t| t.format("%m-%d %H:%M:%S").to_string())
         );
         if let Some(e) = &f.last_error {
             println!("  {}: {e}", f.feed);

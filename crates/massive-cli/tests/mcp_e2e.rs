@@ -91,6 +91,13 @@ fn tools_and_queries_on_real_data() {
     let text = p["messages"][0]["content"]["text"].as_str().unwrap();
     assert!(text.contains(r#"["AAPL", "MSFT"]"#) && text.contains("analyze_tickers"), "{text}");
 
+    // some apps run a prompt without its argument
+    for n in ["research_tickers", "find_ideas", "analyze_question", "build_model"] {
+        let p = mcp.request("prompts/get", json!({"name": n}));
+        let text = p["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(text.to_lowercase().contains("ask me"), "{n}: {text}");
+    }
+
     // agent context resources
     assert_eq!(mcp.request("resources/list", json!({}))["resources"].as_array().unwrap().len(), 6);
     let tpl = mcp.request("resources/templates/list", json!({}));

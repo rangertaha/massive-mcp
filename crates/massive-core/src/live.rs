@@ -327,12 +327,25 @@ struct FeedCounters {
     rows_written: AtomicU64,
     rows_skipped: AtomicU64,
     reconnects: AtomicU64,
+    /// Reconnects in a row that brought no data.
+    quiet: std::sync::atomic::AtomicU32,
     last_event: Mutex<Option<DateTime<Utc>>>,
     last_error: Mutex<Option<String>>,
 }
 
+/// Rows of one feed and day.
+type Batch = ((usize, NaiveDate), Vec<Row>);
+
 /// Rows waiting to be written, per (feed index, day).
 type Buffer = Mutex<HashMap<(usize, NaiveDate), Vec<Row>>>;
+
+/// Without data for this long, a connection that still answers pings is
+/// replaced. Doubles each time it doesn't help, as closed markets are quiet too.
+const QUIET: Duration = Duration::from_secs(15 * 60);
+
+fn quiet_limit(base: Duration, fruitless: u32) -> Duration {
+    base * 2u32.pow(fruitless.min(4))
+}
 
 /// A running consumer: feeds, buffer, flusher.
 pub struct Live {
@@ -342,6 +355,7 @@ pub struct Live {
     key: String,
     flush_every: Duration,
     max_rows: usize,
+    quiet_after: Duration,
     buffer: Buffer,
     buffered: AtomicU64,
     counters: Vec<FeedCounters>,
@@ -381,6 +395,7 @@ impl Live {
             key,
             flush_every: Duration::from_secs(cfg.live.flush_secs.max(10)),
             max_rows: cfg.live.max_buffer_rows.max(1000),
+            quiet_after: QUIET,
             buffer: Default::default(),
             buffered: AtomicU64::new(0),
             status: Mutex::new(status),
@@ -423,7 +438,14 @@ impl Live {
         for t in tasks {
             let _ = t.await;
         }
-        self.clone().flush().await;
+        // the last chance to save what is buffered
+        for wait in [0, 2, 10] {
+            tokio::time::sleep(Duration::from_secs(wait)).await;
+            self.clone().flush().await;
+            if self.buffer.lock().unwrap().is_empty() {
+                break;
+            }
+        }
         self.write_status();
         Ok(())
     }
@@ -521,8 +543,16 @@ impl Live {
         // A silent connection is a dead one: markets send something (at least
         // status) well within this, crypto and forex continuously.
         let idle = Duration::from_secs(if f.market == "stocks" { 600 } else { 180 });
+        let mut last_data = tokio::time::Instant::now();
+        let quiet = quiet_limit(self.quiet_after, c.quiet.load(Ordering::Relaxed));
         loop {
-            let msg = match tokio::time::timeout(idle, ws.next()).await {
+            if last_data.elapsed() >= quiet {
+                c.quiet.fetch_add(1, Ordering::Relaxed);
+                bail!("connected, but no data for {} min", quiet.as_secs() / 60);
+            }
+            let wait = idle.min(quiet.saturating_sub(last_data.elapsed()));
+            let msg = match tokio::time::timeout(wait, ws.next()).await {
+                Err(_) if wait < idle => continue,
                 Err(_) => bail!("no data for {}s", idle.as_secs()),
                 Ok(None) => bail!("connection closed"),
                 Ok(Some(m)) => m?,
@@ -580,6 +610,8 @@ impl Live {
             }
             c.messages.fetch_add(events.len() as u64, Ordering::Relaxed);
             if !rows.is_empty() {
+                last_data = tokio::time::Instant::now();
+                c.quiet.store(0, Ordering::Relaxed);
                 *c.last_event.lock().unwrap() = Some(Utc::now());
                 self.buffered.fetch_add(rows.len() as u64, Ordering::Relaxed);
                 let mut b = self.buffer.lock().unwrap();
@@ -590,9 +622,10 @@ impl Live {
         }
     }
 
-    /// Write everything buffered: one part file per (feed, day).
+    /// Write everything buffered: one part file per (feed, day). What can't be
+    /// written goes back to the buffer for the next time.
     async fn flush(self: Arc<Self>) {
-        let batches: Vec<((usize, NaiveDate), Vec<Row>)> = {
+        let batches: Vec<Batch> = {
             let mut b = self.buffer.lock().unwrap();
             self.buffered.store(0, Ordering::Relaxed);
             std::mem::take(&mut *b).into_iter().collect()
@@ -603,29 +636,61 @@ impl Live {
         }
         let this = self.clone();
         let r = tokio::task::spawn_blocking(move || this.write(batches)).await;
+        let r = r.map(|(files, failed, err)| {
+            self.keep(failed);
+            (files, err)
+        });
         let mut s = self.status.lock().unwrap();
         s.last_flush = Some(Utc::now());
         match r {
-            Ok(Ok(files)) => {
+            Ok((files, err)) => {
                 s.files_written += files;
-                s.last_flush_error = None;
+                s.last_flush_error = err.map(|e| format!("{e:#}"));
             }
-            Ok(Err(e)) => s.last_flush_error = Some(format!("{e:#}")),
             Err(e) => s.last_flush_error = Some(format!("flush panicked: {e}")),
         }
     }
 
-    fn write(&self, batches: Vec<((usize, NaiveDate), Vec<Row>)>) -> Result<u64> {
+    /// Put rows that could not be written back, before newer ones. During a
+    /// long outage the buffer stops at four times its usual limit.
+    fn keep(&self, failed: Vec<Batch>) {
+        for ((i, day), mut rows) in failed {
+            let n = rows.len();
+            if self.buffered.load(Ordering::Relaxed) as usize + n > 4 * self.max_rows {
+                tracing::error!("live {} {day}: {n} rows lost: buffer full", self.feeds[i].name);
+                self.counters[i].rows_skipped.fetch_add(n as u64, Ordering::Relaxed);
+                continue;
+            }
+            self.buffered.fetch_add(n as u64, Ordering::Relaxed);
+            let mut b = self.buffer.lock().unwrap();
+            let newer = b.entry((i, day)).or_default();
+            rows.append(newer);
+            *newer = rows;
+        }
+    }
+
+    /// Files written, batches that could not be, and the first error.
+    fn write(&self, batches: Vec<Batch>) -> (u64, Vec<Batch>, Option<anyhow::Error>) {
         let mut by_feed: BTreeMap<usize, Vec<(NaiveDate, Vec<Row>)>> = BTreeMap::new();
         for ((i, day), rows) in batches {
             by_feed.entry(i).or_default().push((day, rows));
         }
         let mut files = 0;
         let mut first_err = None;
+        let mut failed = vec![];
         for (i, days) in by_feed {
             let f = &self.feeds[i];
-            let ds = catalog::resolve(f.dataset)?;
-            let meta = self.ensure_meta(&ds, f.shape)?;
+            let table = catalog::resolve(f.dataset)
+                .and_then(|ds| Ok((self.ensure_meta(&ds, f.shape)?, ds)));
+            let (meta, ds) = match table {
+                Ok(t) => t,
+                Err(e) => {
+                    tracing::warn!("live {}: {e:#}", f.name);
+                    first_err.get_or_insert(e);
+                    failed.extend(days.into_iter().map(|(day, rows)| ((i, day), rows)));
+                    continue;
+                }
+            };
             let schema = target_schema(&ds, Some(&meta), f.shape);
             for (day, rows) in days {
                 let n = rows.len() as u64;
@@ -640,14 +705,12 @@ impl Live {
                     Err(e) => {
                         tracing::warn!("live {} {day}: {e:#}", f.name);
                         first_err.get_or_insert(e.context(format!("{} {day}", ds.table)));
+                        failed.push(((i, day), rows));
                     }
                 }
             }
         }
-        match first_err {
-            Some(e) => Err(e),
-            None => Ok(files),
-        }
+        (files, failed, first_err)
     }
 
     fn write_day(
@@ -764,9 +827,12 @@ mod tests {
         };
         let s0 = 1_735_689_600_000i64; // 2025-01-01T00:00Z
                                        // two flushes for the same day: two part files, one table
-        live.write(vec![((0, day), vec![bar("ETH-USD", s0, 3.0), bar("BTC-USD", s0, 1.0)])])
-            .unwrap();
-        live.write(vec![((0, day), vec![bar("BTC-USD", s0 + 60_000, 2.0)])]).unwrap();
+        let write = |rows| {
+            let (_, failed, err) = live.write(vec![((0, day), rows)]);
+            assert!(failed.is_empty() && err.is_none(), "{err:?}");
+        };
+        write(vec![bar("ETH-USD", s0, 3.0), bar("BTC-USD", s0, 1.0)]);
+        write(vec![bar("BTC-USD", s0 + 60_000, 2.0)]);
         let e = lake.load_manifest().unwrap().get("crypto_minute", day).cloned().unwrap();
         assert!(e.key.starts_with(KEY_PREFIX));
         assert_eq!(e.rows, 3);
@@ -783,8 +849,72 @@ mod tests {
             m.insert("crypto_minute", day, e);
         })
         .unwrap();
-        live.write(vec![((0, day), vec![bar("BTC-USD", s0 + 120_000, 9.0)])]).unwrap();
+        write(vec![bar("BTC-USD", s0 + 120_000, 9.0)]);
         assert_eq!(live.counters[0].rows_skipped.load(Ordering::Relaxed), 1);
         assert_eq!(lake.load_manifest().unwrap().get("crypto_minute", day).unwrap().rows, 3);
+    }
+
+    /// A failed write (a full disk, a bucket that is down) loses nothing.
+    #[tokio::test]
+    async fn rows_that_cannot_be_written_are_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let lake = Lake::new(dir.path());
+        let cfg = Config { api_key: Some("k".into()), ..Default::default() };
+        let live = Live::new(&cfg, lake.clone(), &["crypto_minute".into()]).unwrap();
+        let day = NaiveDate::from_ymd_opt(2025, 1, 1).unwrap();
+        let add = |s: i64| {
+            let e = json!({"ev":"XA","pair":"BTC-USD","o":1.0,"c":1.0,"h":1.0,"l":1.0,"v":1.0,
+                           "s": 1_735_689_600_000i64 + s});
+            let row = to_row(&live.feeds[0], &e).unwrap();
+            live.buffer.lock().unwrap().entry((0, day)).or_default().push(row);
+            live.buffered.fetch_add(1, Ordering::Relaxed);
+        };
+        // the table's folder can't be made while a file is in its place
+        let in_the_way = lake.table_meta_path("crypto_minute").parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(in_the_way.parent().unwrap()).unwrap();
+        std::fs::write(&in_the_way, "").unwrap();
+        add(0);
+        live.clone().flush().await;
+        let s = live.status();
+        assert!(s.last_flush_error.is_some());
+        assert_eq!((s.feeds[0].rows_buffered, s.feeds[0].rows_written), (1, 0));
+        add(60_000);
+        std::fs::remove_file(&in_the_way).unwrap();
+        live.clone().flush().await;
+        let s = live.status();
+        assert_eq!((s.last_flush_error, s.feeds[0].rows_buffered), (None, 0));
+        assert_eq!(s.feeds[0].rows_written, 2);
+        assert_eq!(lake.load_manifest().unwrap().get("crypto_minute", day).unwrap().rows, 2);
+    }
+
+    /// Pings alone don't make a connection healthy.
+    #[tokio::test]
+    async fn a_feed_that_only_pings_is_replaced() {
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("ws://{}", server.local_addr().unwrap());
+        tokio::spawn(async move {
+            let (s, _) = server.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(s).await.unwrap();
+            while ws.send(Message::Ping(Default::default())).await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            api_key: Some("k".into()),
+            live: crate::config::LiveConfig {
+                realtime_url: url.clone(),
+                delayed_url: url,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut live = Live::new(&cfg, Lake::new(dir.path()), &["crypto_minute".into()]).unwrap();
+        Arc::get_mut(&mut live).unwrap().quiet_after = Duration::from_millis(300);
+        let r = tokio::time::timeout(Duration::from_secs(20), live.session(0)).await.unwrap();
+        assert!(r.unwrap_err().to_string().contains("no data"));
+        assert_eq!(live.counters[0].quiet.load(Ordering::Relaxed), 1);
+        assert_eq!(quiet_limit(QUIET, 0).as_secs(), 900);
+        assert_eq!(quiet_limit(QUIET, 99).as_secs(), 4 * 3600);
     }
 }

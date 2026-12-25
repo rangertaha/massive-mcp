@@ -20,6 +20,7 @@ use datafusion::datasource::listing::{
     ListingOptions, ListingTable, ListingTableConfig, ListingTableUrl,
 };
 use datafusion::execution::cache::cache_manager::CacheManagerConfig;
+use datafusion::execution::disk_manager::{DiskManagerBuilder, DiskManagerMode};
 use datafusion::execution::runtime_env::RuntimeEnvBuilder;
 use datafusion::execution::SessionStateBuilder;
 use datafusion::prelude::{col, DataFrame, SQLOptions, SessionConfig, SessionContext};
@@ -143,6 +144,20 @@ impl Fingerprint {
     }
 }
 
+/// Folder for the temporary data of large queries. Each query removes its own;
+/// what a killed process left behind goes after two days.
+fn spill_dir(root: &std::path::Path) -> Option<std::path::PathBuf> {
+    let dir = root.join("spill");
+    std::fs::create_dir_all(&dir).ok()?;
+    for e in std::fs::read_dir(&dir).ok()?.flatten() {
+        let age = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| t.elapsed().ok());
+        if age.is_some_and(|a| a > Duration::from_secs(2 * 86_400)) {
+            let _ = std::fs::remove_dir_all(e.path());
+        }
+    }
+    Some(dir)
+}
+
 impl Engine {
     pub async fn new(cfg: &Config) -> Result<Self> {
         Self::open_with(
@@ -173,6 +188,12 @@ impl Engine {
                 // footers of a table's whole history (the default is 50 MB)
                 .with_metadata_cache_limit(METADATA_CACHE),
         );
+        // Large sorts and joins go to disk: not to /tmp, which is often small.
+        if let Some(dir) = spill_dir(lake.root()) {
+            rt = rt.with_disk_manager_builder(
+                DiskManagerBuilder::default().with_mode(DiskManagerMode::Directories(vec![dir])),
+            );
+        }
         if memory_limit_mb > 0 {
             let bytes = memory_limit_mb
                 .checked_mul(1024 * 1024)

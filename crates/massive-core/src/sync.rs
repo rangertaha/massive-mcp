@@ -35,6 +35,9 @@ pub struct SyncRequest {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SyncPlan {
+    /// Days in `files` that are here already and are only fetched again
+    /// because they may have changed.
+    pub refresh: Vec<NaiveDate>,
     pub table: String,
     pub prefix: String,
     pub from: NaiveDate,
@@ -189,6 +192,7 @@ impl Syncer {
             })
             .collect();
         Ok(SyncPlan {
+            refresh: vec![],
             table: req.dataset.table.clone(),
             prefix: req.dataset.prefix.clone(),
             from: req.from,
@@ -224,7 +228,10 @@ impl Syncer {
                 etag: None,
             })
             .collect();
+        let here = |f: &&RemoteFile| manifest.get(&req.dataset.table, f.date).is_some();
+        let refresh = files.iter().filter(here).map(|f| f.date).collect();
         Ok(SyncPlan {
+            refresh,
             table: req.dataset.table.clone(),
             prefix: req.dataset.prefix.clone(),
             from: req.from,
@@ -251,6 +258,7 @@ impl Syncer {
             etag: None,
         };
         Ok(SyncPlan {
+            refresh: vec![],
             table: req.dataset.table.clone(),
             prefix: req.dataset.prefix.clone(),
             from: today,
@@ -605,7 +613,7 @@ impl SyncPlan {
         // (which have no file) don't split a range.
         let mut out: Vec<(NaiveDate, NaiveDate)> = vec![];
         let mut prev_idx: Option<usize> = None;
-        for f in &self.files {
+        for f in self.files.iter().filter(|f| !self.refresh.contains(&f.date)) {
             let idx = self.remote_dates.binary_search(&f.date).unwrap_or(usize::MAX);
             match (out.last_mut(), prev_idx) {
                 (Some(last), Some(p)) if idx == p + 1 => last.1 = f.date,
@@ -724,6 +732,9 @@ mod tests {
         let gaps = syncer.plan(&req).await.unwrap();
         assert_eq!(gaps.missing_dates(), vec![d2]);
         assert_eq!(gaps.missing_ranges(), vec![(d2, d2)]);
+        // fetched again because it may have changed: not a gap
+        let again = SyncPlan { refresh: vec![d2], ..gaps.clone() };
+        assert!(again.missing_ranges().is_empty());
         let local = local_datasets(&lake).unwrap();
         assert_eq!(local.len(), 1);
         assert_eq!(local[0].0.table, "stocks_day");
